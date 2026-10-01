@@ -1,94 +1,105 @@
-# 啮齿类动物行为学分析平台
+# Rodent Behavior Analysis Platform
 
-基于 **PyQt5 + YOLO** 的大鼠/小鼠行为学视频分析软件，支持六种范式：
-**EPM**（高架十字迷宫）、**OFT**（旷场实验）、**Barnes**（巴恩斯迷宫）、**NOR**（新物体识别）、**TST**（悬尾实验）、**FST**（强迫游泳实验）。
+Video-based behavioral analysis software for rats/mice built on **PyQt5 + YOLO**,
+covering six paradigms: **EPM** (Elevated Plus Maze), **OFT** (Open Field Test),
+**Barnes maze**, **NOR** (Novel Object Recognition), **TST** (Tail Suspension
+Test), and **FST** (Forced Swim Test).
 
-提供自动追踪、分区判定、行为指标计算、轨迹/热图可视化与 Excel/图表导出。
+Provides automatic tracking, zone classification, behavior metric computation,
+trajectory/heatmap visualization, and Excel/chart export.
 
-## 目录结构
+## Repository layout
 
-| 目录 | 说明 |
+| Directory | Description |
 |---|---|
-| `behavior_main/` | **统一平台（主力应用）**：启动器选择六种范式，每个范式一个模块 |
-| `behavior_recorder/` | **行为记录与分析仪（独立应用，英文界面）**：录制 / 素材库 / 分析三个页签，支持录制时实时分析、Arduino TTL 硬件触发；覆盖 EPM/OFT/Barnes/NOR 四种范式 |
-| `epm_analyzer/` | 旧版独立 EPM 应用；其 `model/` 目录同时是统一平台的 EPM 模型来源，**不可删除** |
-| `oft/`、`NOR/`、`barnes_maze/` | 旧版单文件应用（oft 为 Tkinter + 中文界面）；其模型目录同时被统一平台引用 |
-| `fit.py` | 独立命令行工具：从 YOLO 分割掩码拟合 EPM 十字 ROI（`python fit.py --help`） |
+| `behavior_main/` | **Unified platform (main app)**: launcher with six paradigm modules |
+| `behavior_recorder/` | **Behavior Recorder & Analyzer (standalone, English UI)**: Record / Library / Analyze tabs, live analysis while recording, Arduino TTL triggering; EPM/OFT/Barnes/NOR only |
+| `epm_analyzer/` | Legacy standalone EPM app; its `model/` dir also supplies the EPM weights for the unified platform — **do not delete** |
+| `oft/`, `NOR/`, `barnes_maze/` | Legacy single-file apps (oft is Tkinter with a Chinese UI); their model dirs are also referenced by the unified platform |
+| `fit.py` | Standalone CLI: fits an EPM cross ROI from a YOLO segmentation mask (`python fit.py --help`) |
 
-> `behavior_recorder/` 完全独立，不得 import 其他目录的代码；`behavior_main/` 只从旧目录加载模型权重，不加载代码。
+> `behavior_recorder/` is fully standalone and must never import code from other
+> directories; `behavior_main/` only loads model weights from the legacy dirs, never code.
 
-## 环境要求
+## Requirements
 
 - Windows + Python 3.x
-- 依赖（手动安装，无 requirements.txt）：
+- Dependencies (install manually, no requirements.txt):
 
 ```bash
 pip install PyQt5 opencv-python numpy pandas scipy matplotlib openpyxl ultralytics
-# 可选：reportlab（文档生成）、psutil、tensorrt（TensorRT 引擎一键导出）
+# Optional: reportlab (doc generation), psutil, tensorrt (one-click TensorRT engine export)
 ```
 
-- GPU 加速：先按 `oft/requirements-cuda.txt` 从 cu121 索引安装 PyTorch。
+- GPU acceleration: install PyTorch from the cu121 index first (see
+  `oft/requirements-cuda.txt`).
 
-## 快速开始
+## Quick start
 
-### 统一平台（behavior_main）
+### Unified platform (behavior_main)
 
-必须在 `behavior_main/` 目录内运行（相对导入不打包）：
+Must run from inside `behavior_main/` (non-package relative imports):
 
 ```bash
 cd behavior_main
 python main.py
 ```
 
-### 行为记录仪（behavior_recorder）
+### Behavior Recorder (behavior_recorder)
 
 ```bash
 cd behavior_recorder
-python main.py                  # 正常启动
-python main.py --test-source    # 合成运动目标摄像头，无硬件跑通全流程
+python main.py                  # normal launch
+python main.py --test-source    # synthetic moving-blob camera, full flow without hardware
 ```
 
-无 Arduino 时自动降级为状态栏提示，不影响录制。
+A missing/unplugged Arduino degrades to a status hint and never blocks recording.
 
-## 验证与测试
+## Verification & tests
 
 ```bash
-cd behavior_main      && python _verify_imports.py          # 导入链冒烟测试（无需 GUI）
-cd behavior_recorder  && python _verify_imports.py          # 同上
-cd behavior_recorder  && python smoke_test.py               # 无头端到端：录制→素材库→分析→导出
-cd behavior_recorder  && python integration_test.py         # 完整 GUI 集成测试（需显示环境）
-cd behavior_recorder  && python arduino_test_gui.py         # Arduino TTL 离线诊断
+cd behavior_main      && python _verify_imports.py          # import-chain smoke test (no GUI)
+cd behavior_recorder  && python _verify_imports.py          # same
+cd behavior_recorder  && python smoke_test.py               # headless end-to-end: record → library → analyze → export
+cd behavior_recorder  && python integration_test.py         # full GUI integration test (needs a display)
+cd behavior_recorder  && python arduino_test_gui.py         # offline Arduino TTL diagnostics
 ```
 
-## 打包 Windows exe
+## Packaging a Windows exe
 
 ```bash
 cd behavior_main
-build_exe.bat    # PyInstaller（onedir），需 yolo conda 环境，耗时 5–15 分钟
+build_exe.bat    # PyInstaller (onedir), needs the yolo conda env, takes 5–15 min
 ```
 
-产物：`dist/BehaviorPlatform/BehaviorPlatform.exe`（onedir 而非 onefile：torch+CUDA DLL 数 GB）。
-构建产物（`build/`、`dist/`、`build_log.txt`）已加入 `.gitignore`，可随时重建。
+Output: `dist/BehaviorPlatform/BehaviorPlatform.exe` (onedir, not onefile:
+torch + CUDA DLLs are GBs). Build artifacts (`build/`, `dist/`, `build_log.txt`)
+are gitignored and can be rebuilt at any time.
 
-## 模型文件
+## Model weights
 
-| 应用 | 权重 | 位置 |
+| App | Weights | Location |
 |---|---|---|
-| behavior_main | `mouse.pt` + `field.pt`（EPM） | `epm_analyzer/model/`（代码硬编码，勿移动） |
-| behavior_main | OFT / Barnes / NOR | `oft/MODEL/best.pt`、`barnes_maze/model/best.pt`、`NOR/model/best.pt` |
-| behavior_recorder | 全部自带 | `behavior_recorder/models/`（相对路径，整个文件夹可整体拷贝） |
+| behavior_main | `mouse.pt` + `field.pt` (EPM) | `epm_analyzer/model/` (hardcoded, do not move) |
+| behavior_main | OFT / Barnes / NOR | `oft/MODEL/best.pt`, `barnes_maze/model/best.pt`, `NOR/model/best.pt` |
+| behavior_recorder | self-contained | `behavior_recorder/models/` (app-relative paths; the folder is portable) |
 
-- TensorRT `.engine` / `.onnx` 为运行时从 `.pt` 导出的机器相关产物，已 gitignore；缺失时自动回退 `.pt`。
-- 引擎只在推理所在的机器上生成，不要跨机器拷贝。
+- TensorRT `.engine` / `.onnx` files are machine-specific artifacts exported at
+  runtime from the `.pt`; they are gitignored and inference falls back to the
+  `.pt` when missing.
+- Engines must be built on the machine that runs inference — never copy them
+  between machines.
 
-## 旧版应用
+## Legacy apps
 
-各自目录内运行：`oft/` → `python main-gui.py`；`epm_analyzer/` → `python main.py`。
-`NOR/`、`barnes_maze/` 为单文件脚本。旧目录主要作为模型存放处与历史参考保留，新功能一律开发在 `behavior_main/` 或 `behavior_recorder/`。
+Run from their own directories: `oft/` → `python main-gui.py`;
+`epm_analyzer/` → `python main.py`. `NOR/` and `barnes_maze/` are single-file
+scripts. The legacy dirs are kept mainly as model storage and historical
+reference — new development belongs in `behavior_main/` or `behavior_recorder/`.
 
-## 文档索引
+## Docs
 
-- [CLAUDE.md](CLAUDE.md) — 架构深度说明（模块结构、数据流、坑）
-- [AGENTS.md](AGENTS.md) — AI 代理工作指引（精简版）
-- [behavior_recorder/PRD.md](behavior_recorder/PRD.md) — 记录仪产品需求文档
-- [oft/CLAUDE.md](oft/CLAUDE.md) — 旧版 OFT 应用说明
+- [CLAUDE.md](CLAUDE.md) — in-depth architecture notes (module structure, data flow, gotchas)
+- [AGENTS.md](AGENTS.md) — concise working guide for AI agents
+- [behavior_recorder/PRD.md](behavior_recorder/PRD.md) — product spec for the recorder app
+- [oft/CLAUDE.md](oft/CLAUDE.md) — legacy OFT app notes
