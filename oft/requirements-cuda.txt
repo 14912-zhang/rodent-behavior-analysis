@@ -1,0 +1,13 @@
+# Windows + CUDA 12.1
+--index-url https://download.pytorch.org/whl/cu121
+torch
+torchvision
+torchaudio
+
+opencv-python
+Pillow
+ultralytics
+numpy
+pandas
+matplotlib
+openpyxl

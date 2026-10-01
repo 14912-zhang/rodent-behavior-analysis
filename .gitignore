@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+
+# PyInstaller build artifacts (rebuild with: cd behavior_main && build_exe.bat)
+build/
+dist/
+build_log.txt
+
+# Regenerable / machine-specific model artifacts (re-export from the .pt)
+*.engine
+*.onnx
+
+# User-specific runtime state (kept on disk, never committed)
+behavior_recorder/config.json
+behavior_recorder/library/library.json
+
+# Editor / tool sessions
+.zcode/
