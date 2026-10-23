@@ -96,10 +96,3 @@ Run from their own directories: `oft/` → `python main-gui.py`;
 `epm_analyzer/` → `python main.py`. `NOR/` and `barnes_maze/` are single-file
 scripts. The legacy dirs are kept mainly as model storage and historical
 reference — new development belongs in `behavior_main/` or `behavior_recorder/`.
-
-## Docs
-
-- [CLAUDE.md](CLAUDE.md) — in-depth architecture notes (module structure, data flow, gotchas)
-- [AGENTS.md](AGENTS.md) — concise working guide for AI agents
-- [behavior_recorder/PRD.md](behavior_recorder/PRD.md) — product spec for the recorder app
-- [oft/CLAUDE.md](oft/CLAUDE.md) — legacy OFT app notes
