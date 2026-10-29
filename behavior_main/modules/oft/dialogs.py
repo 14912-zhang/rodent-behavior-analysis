@@ -32,6 +32,8 @@ class OFTRoiDialog(QDialog):
         self._draw_start = None
         self._draw_end = None
         self._temp_roi = None
+        self._corner_capture = False
+        self._manual_corners = []  # pixel coords, clicked TL, TR, BR, BL
 
         self.setWindowTitle("OFT ROI Calibration")
         self.setMinimumSize(1200, 800)
@@ -116,6 +118,25 @@ class OFTRoiDialog(QDialog):
         hough_layout.addWidget(self.btn_hough)
         right_layout.addWidget(hough_group)
 
+        manual_group = QGroupBox("Manual Calibration (4 Corners)")
+        manual_layout = QVBoxLayout(manual_group)
+        self.btn_mark_corners = QPushButton("Mark 4 Corners")
+        self.btn_mark_corners.setStyleSheet(
+            "QPushButton { background-color: #0ea5e9; color: white; font-weight: bold; "
+            "border-radius: 5px; padding: 8px; }"
+            "QPushButton:hover { background-color: #0284c7; }")
+        self.btn_mark_corners.clicked.connect(self._start_corner_capture)
+        manual_layout.addWidget(self.btn_mark_corners)
+        manual_help = QLabel(
+            "Click the arena corners in order:\n"
+            "Top-Left, Top-Right, Bottom-Right, Bottom-Left.\n"
+            "Builds the same perspective calibration as\n"
+            "Hough detect, but from your clicks.")
+        manual_help.setWordWrap(True)
+        manual_help.setStyleSheet("color: #64748b; font-size: 11px;")
+        manual_layout.addWidget(manual_help)
+        right_layout.addWidget(manual_group)
+
         param_group = QGroupBox("Arena Parameters")
         param_layout = QGridLayout(param_group)
         param_layout.addWidget(QLabel("Arena Size (cm):"), 0, 0)
@@ -168,6 +189,8 @@ class OFTRoiDialog(QDialog):
 
     def _load_current_video(self):
         path = self.video_paths[self.current_index]
+        self._corner_capture = False
+        self._manual_corners = []
         cap = cv2.VideoCapture(path)
         ret, frame = cap.read()
         cap.release()
@@ -187,6 +210,14 @@ class OFTRoiDialog(QDialog):
         if self._temp_roi:
             mgr = OFTRoiManager.from_dict(self._temp_roi)
             display = mgr.draw_on_frame(display)
+        if self._corner_capture and self._manual_corners:
+            pts = np.array(self._manual_corners, dtype=np.int32)
+            if len(pts) >= 2:
+                cv2.polylines(display, [pts], len(pts) == 4, (0, 255, 255), 2)
+            for i, pt in enumerate(self._manual_corners):
+                cv2.circle(display, pt, 6, (0, 0, 255), -1)
+                cv2.putText(display, self.CORNER_LABELS[i], (pt[0] + 8, pt[1] - 8),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
         if self._drawing and self._draw_start and self._draw_end:
             x1, y1 = self._draw_start
             x2, y2 = self._draw_end
@@ -219,7 +250,59 @@ class OFTRoiDialog(QDialog):
             return (x, y)
         return None
 
+    CORNER_STEPS = [
+        "Click TOP-LEFT corner",
+        "Click TOP-RIGHT corner",
+        "Click BOTTOM-RIGHT corner",
+        "Click BOTTOM-LEFT corner",
+    ]
+    CORNER_LABELS = ["TL", "TR", "BR", "BL"]
+
+    def _start_corner_capture(self):
+        """Manual perspective calibration: click the 4 arena corners."""
+        self._corner_capture = True
+        self._manual_corners = []
+        self.status_label.setText("Manual corners: " + self.CORNER_STEPS[0])
+        self._update_display()
+
+    def _finish_corner_capture(self):
+        corners = [[float(x), float(y)] for x, y in self._manual_corners]
+        area = self._quad_area(corners)
+        if area < 100:
+            self._manual_corners = []
+            self.status_label.setText(
+                "Manual corners: quad too small/degenerate - " + self.CORNER_STEPS[0])
+            return
+        arena_cm = self.arena_size_spin.value()
+        mgr = OFTRoiManager()
+        mgr.set_arena_corners(corners, arena_size_px=650)
+        self._temp_roi = mgr.to_dict()
+        self._temp_roi['arena_size_cm'] = arena_cm
+        self._temp_roi['scale_cm_per_pixel'] = arena_cm / 650.0
+        self._corner_capture = False
+        self.status_label.setText(f"Manual corners set ({int(area)} px area)")
+        self._update_scale_label()
+        self._update_display()
+
+    @staticmethod
+    def _quad_area(corners):
+        xs = [c[0] for c in corners]
+        ys = [c[1] for c in corners]
+        return 0.5 * abs(
+            sum(xs[i] * ys[(i + 1) % 4] - xs[(i + 1) % 4] * ys[i] for i in range(4)))
+
     def _on_mouse_press(self, event):
+        if self._corner_capture and event.button() == Qt.LeftButton:
+            coords = self._label_to_image_coords(event.pos())
+            if coords:
+                self._manual_corners.append(coords)
+                if len(self._manual_corners) >= 4:
+                    self._finish_corner_capture()
+                else:
+                    self.status_label.setText(
+                        "Manual corners: " + self.CORNER_STEPS[len(self._manual_corners)])
+                self._update_display()
+            return
         if event.button() == Qt.LeftButton:
             coords = self._label_to_image_coords(event.pos())
             if coords:

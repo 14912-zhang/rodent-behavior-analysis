@@ -184,15 +184,17 @@ class ROIManager:
     def scale_to_frame(self, frame_shape: Tuple[int, int]) -> 'ROIManager':
         if not self.is_calibrated or self._calibration_frame_shape is None:
             return self.clone()
-        new_manager = ROIManager()
-        new_manager.scale_x = self.scale_x
-        new_manager.scale_y = self.scale_y
-        new_manager.is_calibrated = True
-        new_manager._calibration_frame_shape = frame_shape
         cal_h, cal_w = self._calibration_frame_shape
         new_h, new_w = frame_shape
-        scale_x = new_w / cal_w
-        scale_y = new_h / cal_h
+        scale_x = new_w / cal_w if cal_w else 1.0
+        scale_y = new_h / cal_h if cal_h else 1.0
+        new_manager = ROIManager()
+        # mm/px is millimetres per pixel of THIS frame, so it follows the
+        # frame-size ratio inversely; the zone geometry scales with it.
+        new_manager.scale_x = self.scale_x / scale_x if scale_x else self.scale_x
+        new_manager.scale_y = self.scale_y / scale_y if scale_y else self.scale_y
+        new_manager.is_calibrated = True
+        new_manager._calibration_frame_shape = frame_shape
         new_manager.zones = []
         for zone in self.zones:
             scaled_polygon = None

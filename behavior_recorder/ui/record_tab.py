@@ -833,7 +833,9 @@ class RecordTab(QWidget):
     def _save_live_roi(self, spec, payload, out_path: str) -> None:
         try:
             path = out_path + ROI_SUFFIX
-            data = {"paradigm": spec.id, "roi": spec.roi_payload_to_dict(payload)}
+            data = {"paradigm": spec.id,
+                    "videos": [os.path.basename(out_path)],
+                    "roi": spec.roi_payload_to_dict(payload)}
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             self._append_log(f"Saved live ROI -> {os.path.basename(path)}")

@@ -192,6 +192,11 @@ class OFTAnalysisThread(QThread):
             if result:
                 cap.release()
                 x, y, w, h = result['bbox']
+                # The arena size is unknown here; 40 cm is the usual OFT field,
+                # so distances/speeds are only valid for a 40 cm arena. Say so
+                # instead of letting the numbers look authoritative.
+                self.log.emit("  Auto-detected arena: assuming a 40.0 cm field "
+                              "(calibrate the ROI to set the real arena size)")
                 return {
                     'square_area': (x, y, w),
                     'arena_corners': None,

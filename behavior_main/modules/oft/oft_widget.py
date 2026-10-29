@@ -495,11 +495,16 @@ class OFTWidget(QWidget):
         if not self.video_rois:
             QMessageBox.warning(self, "Warning", "No ROI calibrated yet")
             return
-        first_roi = next(iter(self.video_rois.values()))
+        # Prev/Next rotate self.video_paths in place, so the dict's first entry
+        # is not necessarily the video on screen - prefer the current one.
+        current = self.current_result.video_path if self.current_result else None
+        source_path = current if current in self.video_rois else next(iter(self.video_rois))
+        source = self.video_rois[source_path]
         for p in self.video_paths:
-            self.video_rois[p] = dict(first_roi)
+            self.video_rois[p] = dict(source)
         self.roi_status_label.setText(f"Status: Applied to all {len(self.video_paths)} videos")
-        self._log(f"ROI applied to all {len(self.video_paths)} videos")
+        self._log(f"ROI of {os.path.basename(source_path)} applied to all "
+                  f"{len(self.video_paths)} videos")
 
     def _select_event_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Event CSV", "", "CSV Files (*.csv)")

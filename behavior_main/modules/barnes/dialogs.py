@@ -7,8 +7,8 @@ import cv2
 import numpy as np
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QPushButton, QDoubleSpinBox, QGroupBox, QScrollArea,
-    QWidget, QSplitter, QDialogButtonBox
+    QPushButton, QDoubleSpinBox, QSpinBox, QGroupBox, QScrollArea,
+    QWidget, QSplitter, QDialogButtonBox, QMessageBox
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QPixmap
@@ -30,6 +30,8 @@ class BarnesRoiDialog(QDialog):
         self._drawing = False
         self._center = None
         self._radius = 0
+        self._two_click_mode = False
+        self._pending_center = None
 
         self.setWindowTitle("Barnes Maze ROI Calibration")
         self.setMinimumSize(1100, 750)
@@ -85,6 +87,42 @@ class BarnesRoiDialog(QDialog):
         detect_layout.addWidget(self.btn_auto)
         right_layout.addWidget(detect_group)
 
+        manual_group = QGroupBox("Manual Calibration")
+        manual_layout = QVBoxLayout(manual_group)
+        self.btn_two_click = QPushButton("Two-Click Circle")
+        self.btn_two_click.setCheckable(True)
+        self.btn_two_click.setStyleSheet(
+            "QPushButton { background-color: #0ea5e9; color: white; font-weight: bold; "
+            "border-radius: 5px; padding: 8px; }"
+            "QPushButton:hover { background-color: #0284c7; }")
+        self.btn_two_click.toggled.connect(self._toggle_two_click)
+        manual_layout.addWidget(self.btn_two_click)
+        fine_grid = QGridLayout()
+        fine_grid.addWidget(QLabel("Center X (px):"), 0, 0)
+        self.spin_cx = QSpinBox()
+        self.spin_cx.setRange(0, 100000)
+        self.spin_cx.valueChanged.connect(self._on_fine_adjust)
+        fine_grid.addWidget(self.spin_cx, 0, 1)
+        fine_grid.addWidget(QLabel("Center Y (px):"), 1, 0)
+        self.spin_cy = QSpinBox()
+        self.spin_cy.setRange(0, 100000)
+        self.spin_cy.valueChanged.connect(self._on_fine_adjust)
+        fine_grid.addWidget(self.spin_cy, 1, 1)
+        fine_grid.addWidget(QLabel("Radius (px):"), 2, 0)
+        self.spin_r = QSpinBox()
+        self.spin_r.setRange(0, 100000)
+        self.spin_r.valueChanged.connect(self._on_fine_adjust)
+        fine_grid.addWidget(self.spin_r, 2, 1)
+        manual_layout.addLayout(fine_grid)
+        manual_help = QLabel(
+            "Two-Click: click the circle center, then\n"
+            "click any point on its edge.\n"
+            "Fine Adjust: nudge center/radius in pixels.")
+        manual_help.setWordWrap(True)
+        manual_help.setStyleSheet("color: #64748b; font-size: 11px;")
+        manual_layout.addWidget(manual_help)
+        right_layout.addWidget(manual_group)
+
         param_group = QGroupBox("Arena Parameters")
         param_layout = QGridLayout(param_group)
         param_layout.addWidget(QLabel("Disk Diameter (cm):"), 0, 0)
@@ -92,6 +130,7 @@ class BarnesRoiDialog(QDialog):
         self.diameter_spin.setRange(20.0, 300.0)
         self.diameter_spin.setValue(75.0)
         self.diameter_spin.setSingleStep(5.0)
+        self.diameter_spin.valueChanged.connect(self._on_diameter_changed)
         param_layout.addWidget(self.diameter_spin, 0, 1)
         self.scale_label = QLabel("Scale: --")
         self.scale_label.setStyleSheet("color: #0284c7;")
@@ -137,6 +176,7 @@ class BarnesRoiDialog(QDialog):
 
     def _load_current_video(self):
         path = self.video_paths[self.current_index]
+        self._pending_center = None
         cap = cv2.VideoCapture(path)
         ret, frame = cap.read()
         cap.release()
@@ -152,9 +192,12 @@ class BarnesRoiDialog(QDialog):
             self._center = saved.get('circle_center')
             self._radius = saved.get('circle_radius', 0)
             self.roi_data = saved
+            self.diameter_spin.blockSignals(True)
             self.diameter_spin.setValue(saved.get('disk_diameter_cm', 75.0))
+            self.diameter_spin.blockSignals(False)
             scale = saved.get('scale_cm_per_pixel', 0)
             self.scale_label.setText(f"Scale: {scale:.4f} cm/px" if scale else "Scale: --")
+            self._sync_fine_adjust()
             self.status_label.setText(f"{os.path.basename(path)}: r={self._radius}px (saved)")
         else:
             self._center = None
@@ -172,6 +215,10 @@ class BarnesRoiDialog(QDialog):
         if self._center and self._radius > 0:
             cv2.circle(display, self._center, self._radius, (0, 255, 0), 2)
             cv2.circle(display, self._center, 3, (0, 0, 255), -1)
+        if self._pending_center is not None:
+            # center clicked, waiting for the edge click
+            cv2.drawMarker(display, self._pending_center, (0, 165, 255),
+                           cv2.MARKER_CROSS, 26, 2)
         self._show_image(display)
 
     def _show_image(self, img):
@@ -199,7 +246,82 @@ class BarnesRoiDialog(QDialog):
             return (x, y)
         return None
 
+    def _toggle_two_click(self, checked):
+        self._two_click_mode = checked
+        self._pending_center = None
+        if checked:
+            self.status_label.setText("Two-Click: click the circle CENTER")
+
+    def _apply_circle(self, center, radius):
+        """Store the circle and rebuild roi_data/scale. Returns True on success."""
+        if radius <= 10:
+            return False
+        diameter_cm = self.diameter_spin.value()
+        scale = diameter_cm / (radius * 2)
+        self._center = (int(center[0]), int(center[1]))
+        self._radius = int(radius)
+        self.roi_data = {
+            'circle_center': self._center,
+            'circle_radius': self._radius,
+            'disk_diameter_cm': diameter_cm,
+            'scale_cm_per_pixel': scale,
+        }
+        self._sync_fine_adjust()
+        self.scale_label.setText(f"Scale: {scale:.4f} cm/px")
+        return True
+
+    def _sync_fine_adjust(self):
+        if not self._center:
+            return
+        for spin, val in ((self.spin_cx, self._center[0]),
+                          (self.spin_cy, self._center[1]),
+                          (self.spin_r, self._radius)):
+            spin.blockSignals(True)
+            spin.setValue(int(val))
+            spin.blockSignals(False)
+
+    def _on_diameter_changed(self, _value=None):
+        # The disk diameter belongs to the current video's ROI, so re-derive the
+        # scale now instead of only on OK: otherwise the change is lost when the
+        # user pages to the next video.
+        if self._center and self._radius > 10:
+            self._apply_circle(self._center, self._radius)
+
+    def _on_fine_adjust(self, _value=None):
+        if not self._center:
+            return
+        cx, cy, r = self.spin_cx.value(), self.spin_cy.value(), self.spin_r.value()
+        if r <= 10:
+            self.status_label.setText("Fine Adjust: radius too small (min 11 px)")
+            self._sync_fine_adjust()
+            return
+        if self._apply_circle((cx, cy), r):
+            self.status_label.setText(f"Circle: center=({cx}, {cy}) r={r}px")
+
     def _on_mouse_press(self, event):
+        if self._two_click_mode and event.button() == Qt.LeftButton:
+            coords = self._label_to_image_coords(event.pos())
+            if coords:
+                if self._pending_center is None:
+                    self._pending_center = coords
+                    self._center = coords
+                    # keep the radius (shown as a preview) and the fine-adjust
+                    # spins in step with the freshly clicked center
+                    self._sync_fine_adjust()
+                    self.status_label.setText("Two-Click: click the circle EDGE")
+                    self._update_display()
+                elif self._apply_circle(self._pending_center,
+                                        int(np.hypot(coords[0] - self._pending_center[0],
+                                                     coords[1] - self._pending_center[1]))):
+                    self._two_click_mode = False
+                    self._pending_center = None
+                    self.btn_two_click.setChecked(False)
+                    self.status_label.setText(
+                        f"Circle: center={self._center} r={self._radius}px")
+                else:
+                    self.status_label.setText(
+                        "Two-Click: radius too small - click farther from center")
+            return
         if event.button() == Qt.LeftButton:
             coords = self._label_to_image_coords(event.pos())
             if coords:
@@ -219,17 +341,8 @@ class BarnesRoiDialog(QDialog):
     def _on_mouse_release(self, event):
         if event.button() == Qt.LeftButton and self._drawing:
             self._drawing = False
-            if self._center and self._radius > 10:
-                diameter_cm = self.diameter_spin.value()
-                scale = diameter_cm / (self._radius * 2)
-                self.roi_data = {
-                    'circle_center': self._center,
-                    'circle_radius': self._radius,
-                    'disk_diameter_cm': diameter_cm,
-                    'scale_cm_per_pixel': scale,
-                }
-                self.scale_label.setText(f"Scale: {scale:.4f} cm/px")
-                self.status_label.setText(f"Circle: r={self._radius}px ({diameter_cm}cm)")
+            if self._center and self._apply_circle(self._center, self._radius):
+                self.status_label.setText(f"Circle: center={self._center} r={self._radius}px")
             self._update_display()
 
     def _auto_detect(self):
@@ -238,18 +351,8 @@ class BarnesRoiDialog(QDialog):
         result = BarnesRoiManager.auto_detect_disk(self.original_image)
         if result:
             center, radius = result
-            self._center = center
-            self._radius = radius
-            diameter_cm = self.diameter_spin.value()
-            scale = diameter_cm / (radius * 2)
-            self.roi_data = {
-                'circle_center': center,
-                'circle_radius': radius,
-                'disk_diameter_cm': diameter_cm,
-                'scale_cm_per_pixel': scale,
-            }
-            self.scale_label.setText(f"Scale: {scale:.4f} cm/px")
-            self.status_label.setText(f"Auto detected: r={radius}px ({diameter_cm}cm)")
+            if self._apply_circle(center, radius):
+                self.status_label.setText(f"Auto detected: center={self._center} r={self._radius}px")
         else:
             self.status_label.setText("Auto detection failed - draw manually")
         self._update_display()
@@ -278,6 +381,17 @@ class BarnesRoiDialog(QDialog):
         self.status_label.setText(f"ROI applied to all {len(self.video_paths)} videos")
 
     def _on_accept(self):
+        if self._pending_center is not None:
+            # Two-click left mid-way: keep the clicked center (with the radius
+            # in hand), or say so instead of dropping it silently.
+            if self._radius > 10:
+                self._apply_circle(self._pending_center, self._radius)
+            else:
+                QMessageBox.information(
+                    self, "Two-Click incomplete",
+                    "Click a point on the circle edge to set the radius - "
+                    "a center click alone cannot define a circle.")
+            self._pending_center = None
         if self.roi_data:
             self.roi_data['disk_diameter_cm'] = self.diameter_spin.value()
             if self._radius > 0:
