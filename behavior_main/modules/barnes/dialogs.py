@@ -8,7 +8,7 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QPushButton, QDoubleSpinBox, QSpinBox, QGroupBox, QScrollArea,
-    QWidget, QSplitter, QDialogButtonBox, QMessageBox
+    QWidget, QSplitter, QDialogButtonBox
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QPixmap
@@ -130,7 +130,6 @@ class BarnesRoiDialog(QDialog):
         self.diameter_spin.setRange(20.0, 300.0)
         self.diameter_spin.setValue(75.0)
         self.diameter_spin.setSingleStep(5.0)
-        self.diameter_spin.valueChanged.connect(self._on_diameter_changed)
         param_layout.addWidget(self.diameter_spin, 0, 1)
         self.scale_label = QLabel("Scale: --")
         self.scale_label.setStyleSheet("color: #0284c7;")
@@ -192,9 +191,7 @@ class BarnesRoiDialog(QDialog):
             self._center = saved.get('circle_center')
             self._radius = saved.get('circle_radius', 0)
             self.roi_data = saved
-            self.diameter_spin.blockSignals(True)
             self.diameter_spin.setValue(saved.get('disk_diameter_cm', 75.0))
-            self.diameter_spin.blockSignals(False)
             scale = saved.get('scale_cm_per_pixel', 0)
             self.scale_label.setText(f"Scale: {scale:.4f} cm/px" if scale else "Scale: --")
             self._sync_fine_adjust()
@@ -215,10 +212,6 @@ class BarnesRoiDialog(QDialog):
         if self._center and self._radius > 0:
             cv2.circle(display, self._center, self._radius, (0, 255, 0), 2)
             cv2.circle(display, self._center, 3, (0, 0, 255), -1)
-        if self._pending_center is not None:
-            # center clicked, waiting for the edge click
-            cv2.drawMarker(display, self._pending_center, (0, 165, 255),
-                           cv2.MARKER_CROSS, 26, 2)
         self._show_image(display)
 
     def _show_image(self, img):
@@ -280,13 +273,6 @@ class BarnesRoiDialog(QDialog):
             spin.setValue(int(val))
             spin.blockSignals(False)
 
-    def _on_diameter_changed(self, _value=None):
-        # The disk diameter belongs to the current video's ROI, so re-derive the
-        # scale now instead of only on OK: otherwise the change is lost when the
-        # user pages to the next video.
-        if self._center and self._radius > 10:
-            self._apply_circle(self._center, self._radius)
-
     def _on_fine_adjust(self, _value=None):
         if not self._center:
             return
@@ -305,9 +291,7 @@ class BarnesRoiDialog(QDialog):
                 if self._pending_center is None:
                     self._pending_center = coords
                     self._center = coords
-                    # keep the radius (shown as a preview) and the fine-adjust
-                    # spins in step with the freshly clicked center
-                    self._sync_fine_adjust()
+                    self._radius = 0
                     self.status_label.setText("Two-Click: click the circle EDGE")
                     self._update_display()
                 elif self._apply_circle(self._pending_center,
@@ -381,17 +365,6 @@ class BarnesRoiDialog(QDialog):
         self.status_label.setText(f"ROI applied to all {len(self.video_paths)} videos")
 
     def _on_accept(self):
-        if self._pending_center is not None:
-            # Two-click left mid-way: keep the clicked center (with the radius
-            # in hand), or say so instead of dropping it silently.
-            if self._radius > 10:
-                self._apply_circle(self._pending_center, self._radius)
-            else:
-                QMessageBox.information(
-                    self, "Two-Click incomplete",
-                    "Click a point on the circle edge to set the radius - "
-                    "a center click alone cannot define a circle.")
-            self._pending_center = None
         if self.roi_data:
             self.roi_data['disk_diameter_cm'] = self.diameter_spin.value()
             if self._radius > 0:

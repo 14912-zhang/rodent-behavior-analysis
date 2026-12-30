@@ -159,6 +159,28 @@ check('ui.library_tab',
       lambda: __import__('ui.library_tab', fromlist=['LibraryTab']))
 check('ui.analyze_tab',
       lambda: __import__('ui.analyze_tab', fromlist=['AnalyzeTab']))
+check('external.rodentflow',
+      lambda: __import__('external.rodentflow', fromlist=['load', 'find_install']))
+check('external.rodentflow_engine',
+      lambda: __import__('external.rodentflow_engine',
+                         fromlist=['RodentFlowEngine']))
+check('external.rodentflow_forms',
+      lambda: __import__('external.rodentflow_forms',
+                         fromlist=['rows_for', 'common_rows', 'ParamValues']))
+check('external.rodentflow_onnx',
+      lambda: __import__('external.rodentflow_onnx',
+                         fromlist=['OnnxPoseModel', 'FramePreparer']))
+check('external.rodentflow_live',
+      lambda: __import__('external.rodentflow_live',
+                         fromlist=['RodentFlowLiveConfig']))
+check('analysis.rodentflow_live_thread',
+      lambda: __import__('analysis.rodentflow_live_thread',
+                         fromlist=['RodentFlowLiveThread']))
+check('ui.rodentflow_calibration_dialog',
+      lambda: __import__('ui.rodentflow_calibration_dialog',
+                         fromlist=['RodentFlowCalibrationDialog']))
+check('ui.rodentflow_tab',
+      lambda: __import__('ui.rodentflow_tab', fromlist=['RodentFlowTab']))
 check('app_window', lambda: __import__('app_window', fromlist=['MainWindow']))
 
 print()

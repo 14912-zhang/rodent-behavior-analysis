@@ -9,10 +9,16 @@ frame so the resulting video can be aligned with an external acquisition system
     1,0.033,"2026-09-30 15:30:45.123",30.0
     2,0.067,"2026-09-30 15:30:45.156",30.0
 
-``time_sec`` is the frame's position in the video (``frame / fps``); ``wall_clock``
-is the local time the frame was captured. Paused frames are never read, so they
-never appear — a pause shows up as a jump in ``wall_clock`` between two adjacent
-rows, and ``time_sec`` stays continuous with the video's own timeline.
+``time_sec`` is the frame's position in the video (``frame / fps``). Frames are
+**1-based**: CSV ``frame=1`` is the video file's frame 0, and offline analyzers
+are 0-based, so a consumer indexing the video directly must subtract 1.
+``wall_clock`` is the host's local time when the frame was *written* (after
+capture and encode), not the camera exposure instant. Paused frames are never
+read, so they never appear — a pause shows up as a jump in ``wall_clock``
+between two adjacent rows, and ``time_sec`` stays continuous with the video's
+own timeline. Use ``wall_clock`` (not ``time_sec``) when aligning with an
+external acquisition system, because live analysis can drop frames and then the
+video timeline runs slower than real time.
 
 Rows are buffered and flushed every ``FLUSH_EVERY`` frames (~2 s at 30 fps) so a
 recording that dies mid-session (camera unplugged, disk full, power loss) still

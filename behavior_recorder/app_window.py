@@ -18,6 +18,7 @@ from library.library_store import LibraryStore
 from ui.analyze_tab import AnalyzeTab
 from ui.library_tab import LibraryTab
 from ui.record_tab import RecordTab
+from ui.rodentflow_tab import RodentFlowTab
 
 
 class MainWindow(QMainWindow):
@@ -34,10 +35,12 @@ class MainWindow(QMainWindow):
         self._record_tab = RecordTab(config, library, test_source=test_source)
         self._library_tab = LibraryTab(library)
         self._analyze_tab = AnalyzeTab(config)
+        self._rodentflow_tab = RodentFlowTab(config)
 
         self._tabs.addTab(self._record_tab, "Record")
         self._tabs.addTab(self._library_tab, "Library")
         self._tabs.addTab(self._analyze_tab, "Analyze")
+        self._tabs.addTab(self._rodentflow_tab, "RodentFlow")
 
         self._record_tab.analyze_requested.connect(self.push_videos_to_analyze)
         self._library_tab.analyze_requested.connect(self.push_videos_to_analyze)
@@ -55,8 +58,19 @@ class MainWindow(QMainWindow):
             f"Sent {len(paths)} video(s) to analysis.")
 
     def closeEvent(self, event) -> None:
-        # Stop background threads so a recording / analysis never leaks across
-        # a window close (the video writer must always be finalized).
-        self._record_tab.shutdown()
+        # Never destroy a still-running recording QThread: closing out from
+        # under it aborts the process or skips writer.release() (MP4 without
+        # moov = unopenable).  RecordTab.shutdown pumps events so the file is
+        # released and registered before this window is destroyed.
+        if not self._record_tab.shutdown():
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(
+                self, "Recording still stopping",
+                "The recording is still finalizing the video file. Please "
+                "wait a few seconds and close the window again — do not "
+                "force-quit the application.")
+            event.ignore()
+            return
         self._analyze_tab.shutdown()
+        self._rodentflow_tab.shutdown()
         super().closeEvent(event)

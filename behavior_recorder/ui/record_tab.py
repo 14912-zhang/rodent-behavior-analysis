@@ -22,7 +22,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from datetime import datetime
+from functools import partial
 from typing import Optional
 
 import cv2
@@ -33,6 +35,7 @@ from PyQt5.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
@@ -53,7 +56,8 @@ from PyQt5.QtWidgets import (
 )
 
 from analysis.live_thread import LiveAnalysisThread
-from analysis.model_cache import clear_model_cache, get_model
+from analysis.model_cache import clear_model_cache, get_model, warmup_model
+from analysis.rodentflow_live_thread import RodentFlowLiveThread
 from analysis.registry import (
     PARADIGM_REGISTRY,
     get_paradigm,
@@ -64,15 +68,21 @@ from camera.camera_manager import enumerate_cameras, get_native_props, open_came
 from camera.preview_thread import PreviewThread
 from camera.recording_thread import RecordingThread
 from camera.synthetic_source import SyntheticFrameSource
+from camera.video_writer import probe_video
 from config import Config, FPS_OPTIONS, RESOLUTIONS
 from export.chart_export import export_charts
 from export.csv_export import rows_from_dicts, write_rows_csv
 from export.excel_export import default_filename, export_batch_excel
+from external.rodentflow import find_install, workspace_models_dir
+from external.rodentflow_engine import RodentFlowEngine
+from external.rodentflow_live import RodentFlowLiveConfig
+from external.rodentflow_onnx import MODEL_FILES
 from hardware.arduino_io import ArduinoIO
 from library.library_store import LibraryStore
 from library.session import PARADIGM_LABELS, STATUS_PARTIAL, format_duration
 from theme import COLORS
 from ui.analyze_tab import ROI_SUFFIX
+from ui.rodentflow_calibration_dialog import RodentFlowCalibrationDialog
 from widgets.image_label import ScaledImageLabel
 from widgets.plot_canvas import PlotCanvas, draw_heatmap, draw_trajectory
 
@@ -84,7 +94,8 @@ EVENTS_SUFFIX = ".events.csv"
 # Paradigm choices for the Record tab; None = record only (no live analysis).
 _LIVE_OPTIONS = [("None (record only)", None)] + \
                 [(f"{spec.abbr} — {spec.name}", spec.id)
-                 for spec in PARADIGM_REGISTRY]
+                 for spec in PARADIGM_REGISTRY] + \
+                [("RodentFlow (live)", "rodentflow")]
 
 # Colormap choices for the live heatmap (mirrors behavior_main's OFT widget).
 HEATMAP_COLORMAPS = ["viridis", "plasma", "inferno", "magma", "hot", "jet"]
@@ -125,7 +136,14 @@ class RecordTab(QWidget):
         self._cap = None
         self._thread: Optional[RecordingThread] = None
         self._preview_thread: Optional[PreviewThread] = None
+        self._last_preview_frame = None   # latest preview frame (BGR numpy)
+        self._preview_mode = None         # (w, h, fps) the preview was opened with
         self._stop_timer: Optional[QTimer] = None
+        self._pending_autostop_ms: Optional[int] = None
+        self._paused_autostop_remaining_ms: Optional[int] = None
+        self._stop_requested_ui = False
+        self._in_shutdown = False
+        self._active_session: Optional[dict] = None
         self._cameras = []
         self._paused = False
         self._had_error = False
@@ -143,6 +161,13 @@ class RecordTab(QWidget):
         self._heat_cmap = 'viridis'
         self._live_result_path = None
         self._live_frame_shape = None
+
+        # RodentFlow live engine state (the ABI engine owns tracking/analysis).
+        self._rf_mode = False
+        self._rf_engine = None
+        self._rf_catalogue = None
+        self._rf_session = None       # calibration payload from the dialog
+        self._rf_status = "Not calibrated"
 
         # Arduino TTL interface (D8 recording pulse, D9 NOR exploration).
         self._arduino: Optional[ArduinoIO] = None
@@ -162,8 +187,11 @@ class RecordTab(QWidget):
         left.addWidget(self._camera_group())
         left.addWidget(self._settings_group())
         self._live_group_box = self._live_group()
+        self._rf_group_box = self._rf_group()
+        self._rf_group_box.setVisible(False)
         left.addWidget(self._arduino_group())
         left.addWidget(self._live_group_box)
+        left.addWidget(self._rf_group_box)
         left.addWidget(self._control_group())
         left.addWidget(self._log_group())
         left.addStretch(1)
@@ -315,8 +343,12 @@ class RecordTab(QWidget):
         grid.addLayout(row)
 
         self._keep_cam_check = QCheckBox(
-            "Keep camera open between recordings")
+            "Release camera cleanly after each recording")
         self._keep_cam_check.setChecked(True)
+        self._keep_cam_check.setEnabled(False)
+        self._keep_cam_check.setToolTip(
+            "The recording thread always releases its camera capture on stop "
+            "so the device is never left locked between sessions.")
         grid.addWidget(self._keep_cam_check)
 
         box.setLayout(grid)
@@ -525,6 +557,99 @@ class RecordTab(QWidget):
         box.setLayout(grid)
         return box
 
+    def _rf_group(self) -> QGroupBox:
+        box = QGroupBox("RodentFlow Live")
+        grid = QVBoxLayout()
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Task:"))
+        self._rf_task_combo = QComboBox()
+        self._rf_task_combo.addItem("Loading tasks…", "")
+        self._rf_task_combo.currentIndexChanged.connect(self._rf_task_changed)
+        row.addWidget(self._rf_task_combo, 1)
+        grid.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Phase:"))
+        self._rf_phase_combo = QComboBox()
+        self._rf_phase_combo.currentIndexChanged.connect(self._rf_phase_changed)
+        row.addWidget(self._rf_phase_combo, 1)
+        grid.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Animals:"))
+        self._rf_animals_spin = QSpinBox()
+        self._rf_animals_spin.setRange(1, 10)
+        self._rf_animals_spin.setValue(int(self._config.get("rodentflow_live_animals") or 1))
+        self._rf_animals_spin.valueChanged.connect(self._rf_inference_changed)
+        row.addWidget(self._rf_animals_spin)
+        row.addWidget(QLabel("Coat:"))
+        self._rf_coat_combo = QComboBox()
+        self._rf_coat_combo.currentIndexChanged.connect(self._rf_inference_changed)
+        row.addWidget(self._rf_coat_combo, 1)
+        grid.addLayout(row)
+
+        self._rf_model_label = QLabel("Model: —")
+        self._rf_model_label.setWordWrap(True)
+        self._rf_model_label.setStyleSheet(f"color: {COLORS['text_secondary']};")
+        grid.addWidget(self._rf_model_label)
+        self._rf_backend_label = QLabel("Backend: — (set on start)")
+        self._rf_backend_label.setWordWrap(True)
+        self._rf_backend_label.setStyleSheet(f"color: {COLORS['text_secondary']};")
+        grid.addWidget(self._rf_backend_label)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Provider:"))
+        self._rf_provider_combo = QComboBox()
+        self._rf_provider_combo.addItem("GPU (DirectML)", "DML")
+        self._rf_provider_combo.addItem("CPU", "CPU")
+        saved_provider = str(self._config.get("rodentflow_live_provider") or "DML")
+        provider_index = self._rf_provider_combo.findData(saved_provider)
+        if provider_index < 0:
+            provider_index = self._rf_provider_combo.findText(saved_provider)
+        if provider_index >= 0:
+            self._rf_provider_combo.setCurrentIndex(provider_index)
+        self._rf_provider_combo.currentIndexChanged.connect(
+            self._rf_provider_changed)
+        row.addWidget(self._rf_provider_combo, 1)
+        row.addWidget(QLabel("Every:"))
+        self._rf_stride_spin = QSpinBox()
+        self._rf_stride_spin.setRange(1, 10)
+        self._rf_stride_spin.setValue(int(self._config.get("rodentflow_live_stride") or 1))
+        row.addWidget(self._rf_stride_spin)
+        row.addWidget(QLabel("frame(s)"))
+        grid.addLayout(row)
+
+        self._rf_gray_check = QCheckBox("Grayscale preprocessing")
+        gray = self._config.get("rodentflow_live_grayscale")
+        self._rf_gray_check.setChecked(True if gray is None else bool(gray))
+        grid.addWidget(self._rf_gray_check)
+
+        row = QHBoxLayout()
+        self._rf_calibrate_btn = QPushButton("Calibrate RodentFlow…")
+        self._rf_calibrate_btn.setStyleSheet(
+            f"background-color: {COLORS['warning']}; color: #0f172a;")
+        self._rf_calibrate_btn.clicked.connect(self._rf_calibrate)
+        row.addWidget(self._rf_calibrate_btn)
+        self._rf_cal_status = QLabel("Not calibrated")
+        self._rf_cal_status.setWordWrap(True)
+        self._rf_cal_status.setStyleSheet(f"color: {COLORS['text_secondary']};")
+        row.addWidget(self._rf_cal_status, 1)
+        grid.addLayout(row)
+
+        self._rf_metrics_label = QLabel("—")
+        self._rf_metrics_label.setWordWrap(True)
+        self._rf_metrics_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self._rf_metrics_label.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; font-family: 'Consolas', "
+            f"monospace; font-size: 11px;")
+        self._rf_metrics_label.setMaximumHeight(150)
+        grid.addWidget(self._rf_metrics_label)
+
+        box.setLayout(grid)
+        self._rf_update_coat_choices()
+        return box
+
     def _control_group(self) -> QGroupBox:
         box = QGroupBox("Record")
         v = QVBoxLayout()
@@ -578,8 +703,8 @@ class RecordTab(QWidget):
 
     def _refresh_cameras(self) -> None:
         # A running preview holds the old camera; stop it before re-enumerating.
-        if self._preview_thread is not None and self._preview_thread.isRunning():
-            self._stop_preview()
+        if self._preview_thread is not None and not self._stop_preview():
+            return
         self._camera_combo.clear()
         self._camera_info.setText("Scanning for cameras…")
         if self._test_source:
@@ -628,8 +753,9 @@ class RecordTab(QWidget):
             self._start_preview()
 
     def _start_preview(self) -> None:
-        if self._preview_thread is not None and self._preview_thread.isRunning():
-            return
+        if self._preview_thread is not None:
+            if not self._stop_preview():
+                return
         if self._thread is not None and self._thread.isRunning():
             self._append_log("Cannot preview while recording.")
             return
@@ -654,18 +780,43 @@ class RecordTab(QWidget):
             source = None
         self._preview_thread = PreviewThread(
             video_capture=cap, frame_source=source, parent=self)
-        self._preview_thread.preview_frame.connect(self._preview.set_frame)
+        self._preview_thread.preview_frame.connect(self._on_preview_frame)
         self._preview_thread.error.connect(self._append_log)
         self._preview_thread.start()
+        self._preview_mode = (width, height, fps)
         self._preview_btn.setText("Stop Preview")
         self._append_log("Preview started…")
 
-    def _stop_preview(self) -> None:
-        if self._preview_thread is not None:
-            self._preview_thread.stop()
-            self._preview_thread.wait(2000)
+    def _on_preview_frame(self, frame) -> None:
+        # Keep the latest frame so ROI calibration can take a snapshot without
+        # reopening the camera (the preview already holds the device — see
+        # _grab_snapshot).
+        self._last_preview_frame = frame
+        self._preview.set_frame(frame)
+
+    def _stop_preview(self) -> bool:
+        """Stop preview thread and release its capture. Returns True if stopped.
+
+        Never drops the reference of a still-running preview thread: doing so
+        used to leave a second VideoCapture holding the device while recording
+        tried to open it.
+        """
+        thread = self._preview_thread
+        if thread is not None:
+            thread.stop()
+            deadline = time.monotonic() + 5.0
+            while thread.isRunning() and time.monotonic() < deadline:
+                QApplication.processEvents()
+                thread.wait(50)
+            if thread.isRunning():
+                self._append_log(
+                    "Preview did not stop cleanly (camera read still blocking).")
+                return False
             self._preview_thread = None
+        self._last_preview_frame = None
+        self._preview_mode = None
         self._preview_btn.setText("Start Preview")
+        return True
 
     # -- paradigm / live-analysis controls ---------------------------------
 
@@ -675,6 +826,32 @@ class RecordTab(QWidget):
 
     def _on_paradigm_changed(self, _index: int) -> None:
         spec_id = self._tag_from_combo()
+        self._rf_mode = (spec_id == "rodentflow")
+        if self._rf_mode:
+            # RodentFlow is a separate engine path; the YOLO live group stays
+            # hidden and the existing four paradigms are untouched.
+            self._live_spec = None
+            self._live_roi_payload = None
+            self._live_roi_ref = ""
+            self._live_result = None
+            self._roi_status.setText("Not calibrated")
+            self._metrics_label.setText("—")
+            self._rf_metrics_label.setText("—")
+            self._rf_backend_label.setText("Backend: — (set on start)")
+            self._rf_backend_label.setStyleSheet(
+                f"color: {COLORS['text_secondary']};")
+            self._rf_cal_status.setText("Not calibrated")
+            self._clear_live_results()
+            self._rf_group_box.setVisible(True)
+            self._live_group_box.setVisible(False)
+            self._rf_ensure_catalogue()
+            self._rf_update_coat_choices()
+            self._rf_model_hint()
+            return
+
+        self._rf_group_box.setVisible(False)
+        if self._rf_session is not None:
+            self._rf_session = None
         self._live_spec = get_paradigm(spec_id) if spec_id else None
         spec = self._live_spec
         self._live_roi_payload = None
@@ -696,6 +873,263 @@ class RecordTab(QWidget):
                 self._model_edit.setText(saved)
         self._conf_spin.setValue(spec.default_confidence)
         self._stride_spin.setValue(spec.default_detection_stride)
+
+    # -- RodentFlow live controls -----------------------------------------
+
+    def _rf_session_file(self) -> str:
+        configured = self._config.get("rodentflow_live_session_path") or ""
+        if configured:
+            return str(configured)
+        return os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "rodentflow_live_session.json")
+
+    def _rf_ensure_catalogue(self) -> bool:
+        if self._rf_catalogue is not None:
+            return True
+        try:
+            self._rf_engine = RodentFlowEngine()
+            self._rf_catalogue = self._rf_engine.catalogue()
+        except Exception as exc:
+            self._rf_catalogue = None
+            self._rf_cal_status.setText(f"Engine unavailable: {exc}")
+            self._append_log(f"RodentFlow engine unavailable: {exc}")
+            return False
+        paradigms = self._rf_catalogue.get("paradigms") or []
+        self._rf_task_combo.blockSignals(True)
+        self._rf_task_combo.clear()
+        for paradigm in paradigms:
+            self._rf_task_combo.addItem(
+                "{} ({})".format(paradigm.get("englishName") or
+                                 paradigm.get("title"),
+                                 paradigm.get("id")),
+                paradigm.get("id"))
+        self._rf_task_combo.blockSignals(False)
+        saved = str(self._config.get("rodentflow_live_task") or "")
+        index = self._rf_task_combo.findData(saved)
+        if index < 0:
+            index = self._rf_task_combo.findData("open_field")
+        if index >= 0:
+            self._rf_task_combo.blockSignals(True)
+            self._rf_task_combo.setCurrentIndex(index)
+            self._rf_task_combo.blockSignals(False)
+        self._rf_task_changed()
+        self._rf_load_saved_session()
+        return True
+
+    def _rf_load_saved_session(self) -> None:
+        path = self._rf_session_file()
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict) or not payload.get("calibration"):
+            return
+        if payload.get("task") != self._rf_task_combo.currentData():
+            return
+        self._rf_session = payload
+        ppc = payload.get("pixels_per_cm")
+        objects = ""
+        if payload.get("task") == "novel_object_recognition":
+            objects = " | objects: {} (novel {})".format(
+                payload.get("object_count") or 2,
+                payload.get("novel_object") or "B")
+        elif payload.get("task") == "barnes_maze":
+            objects = " | holes: {}".format(
+                (payload.get("params") or {}).get("holeCount", "?"))
+        self._rf_cal_status.setText(
+            "{} | {} | {}{}{}".format(
+                payload.get("task"),
+                (payload.get("calibration") or {}).get("kind"),
+                "metric" if ppc else "pixel units",
+                " | {:.2f} px/cm".format(ppc) if ppc else "",
+                objects))
+
+    def _rf_entry(self) -> dict:
+        task = self._rf_task_combo.currentData()
+        for paradigm in (self._rf_catalogue or {}).get("paradigms") or []:
+            if paradigm.get("id") == task:
+                return paradigm
+        return {}
+
+    def _rf_task_changed(self) -> None:
+        entry = self._rf_entry()
+        self._rf_animals_spin.blockSignals(True)
+        if entry.get("isGroup"):
+            self._rf_animals_spin.setEnabled(True)
+            self._rf_animals_spin.setRange(3, 10)
+            self._rf_animals_spin.setValue(
+                max(3, min(10, int(self._config.get("rodentflow_live_animals") or 4))))
+        else:
+            self._rf_animals_spin.setRange(1, 10)
+            self._rf_animals_spin.setValue(int(entry.get("animalCount") or 1))
+            self._rf_animals_spin.setEnabled(False)
+        self._rf_animals_spin.blockSignals(False)
+        self._rf_update_coat_choices()
+        self._rf_phase_combo.blockSignals(True)
+        self._rf_phase_combo.clear()
+        for phase in entry.get("phases") or []:
+            self._rf_phase_combo.addItem(
+                phase.get("title") or phase.get("key"), phase.get("key"))
+        saved_phase = str(self._config.get("rodentflow_live_phase") or "")
+        index = self._rf_phase_combo.findData(saved_phase)
+        if index < 0 and self._rf_phase_combo.count():
+            index = 0
+        if index >= 0:
+            self._rf_phase_combo.setCurrentIndex(index)
+        self._rf_phase_combo.blockSignals(False)
+        self._rf_session = None
+        self._rf_cal_status.setText("Not calibrated")
+        self._rf_metrics_label.setText("—")
+        self._rf_model_hint()
+        self._config.set("rodentflow_live_task", self._rf_task_combo.currentData())
+        self._config.set("rodentflow_live_phase", self._rf_phase_combo.currentData() or "")
+        self._config.save()
+
+    def _rf_phase_changed(self) -> None:
+        if self._rf_catalogue is None:
+            return
+        self._rf_session = None
+        self._rf_cal_status.setText("Not calibrated")
+
+    def _rf_update_coat_choices(self) -> None:
+        animals = int(self._rf_animals_spin.value())
+        current = str(self._rf_coat_combo.currentData() or
+                      self._config.get("rodentflow_live_coat") or "dark")
+        if animals >= 3:
+            choices = [("Dark", "dark")]
+        elif animals == 2:
+            choices = [("Dark", "dark"), ("Dark + White", "darkWhite")]
+        else:
+            choices = [("Dark", "dark"), ("White", "white")]
+        self._rf_coat_combo.blockSignals(True)
+        self._rf_coat_combo.clear()
+        for label, value in choices:
+            self._rf_coat_combo.addItem(label, value)
+        index = self._rf_coat_combo.findData(current)
+        self._rf_coat_combo.setCurrentIndex(index if index >= 0 else 0)
+        self._rf_coat_combo.blockSignals(False)
+        self._rf_model_hint()
+
+    def _rf_inference_changed(self) -> None:
+        self._rf_update_coat_choices()
+        self._rf_model_hint()
+        self._config.set("rodentflow_live_animals", int(self._rf_animals_spin.value()))
+        self._config.set("rodentflow_live_coat",
+                         self._rf_coat_combo.currentData() or "dark")
+        self._config.save()
+
+    def _rf_model_hint(self) -> None:
+        animals = int(self._rf_animals_spin.value()) if hasattr(
+            self, "_rf_animals_spin") else 1
+        coat = str(self._rf_coat_combo.currentData() or "dark") if hasattr(
+            self, "_rf_coat_combo") else "dark"
+        if animals >= 3:
+            prefix = "GroupPose6"
+        elif animals == 2:
+            prefix = "MousePose6DyadBW" if coat == "darkWhite" else "MousePose6Dyad"
+        else:
+            prefix = "WhiteMousePose6" if coat == "white" else "MousePose6"
+        filename = next((name for key, name in MODEL_FILES if key == prefix), "")
+        self._rf_model_label.setText(f"Model: {filename or '-'}")
+
+    def _rf_calibrate(self) -> None:
+        if not self._rf_ensure_catalogue():
+            return
+        task = self._rf_task_combo.currentData()
+        if not task:
+            return
+        frame = self._grab_snapshot()
+        if frame is None:
+            QMessageBox.warning(self, "No camera frame",
+                                "Start a preview or connect the camera first.")
+            return
+        inference = {
+            "stride": int(self._rf_stride_spin.value()),
+            "grayscale": bool(self._rf_gray_check.isChecked()),
+            "animalCount": int(self._rf_animals_spin.value()),
+            "startTime": 0, "endTime": 0,
+            "region": "arena", "arenaMargin": 0.12,
+            "coat": str(self._rf_coat_combo.currentData() or "dark"),
+        }
+        dialog = RodentFlowCalibrationDialog(
+            self._rf_engine, frame, task=str(task),
+            phase=str(self._rf_phase_combo.currentData() or ""),
+            animals=int(self._rf_animals_spin.value()),
+            coat=str(self._rf_coat_combo.currentData() or "dark"),
+            session=self._rf_session, inference=inference, parent=self)
+        if not dialog.exec_():
+            return
+        payload = dialog.result_payload()
+        if not payload.get("calibration"):
+            return
+        self._rf_session = payload
+        ppc = payload.get("pixels_per_cm")
+        objects = ""
+        if payload.get("task") == "novel_object_recognition":
+            objects = " | objects: {} (novel {})".format(
+                payload.get("object_count") or 2,
+                payload.get("novel_object") or "B")
+        elif payload.get("task") == "barnes_maze":
+            objects = " | holes: {}".format(
+                (payload.get("params") or {}).get("holeCount", "?"))
+        self._rf_cal_status.setText(
+            "{} | {} | {}{}{}".format(
+                payload.get("task"),
+                (payload.get("calibration") or {}).get("kind"),
+                "metric" if ppc else "pixel units",
+                " | {:.2f} px/cm".format(ppc) if ppc else "",
+                objects))
+        path = self._rf_session_file()
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            self._config.set("rodentflow_live_session_path", path)
+            self._config.save()
+        except OSError as exc:
+            self._append_log(f"Warning: could not save calibration: {exc}")
+
+    def _rf_live_config(self):
+        if self._rf_session is None:
+            return None
+        payload = self._rf_session
+        params = payload.get("params") or {}
+        object_radius = payload.get("object_radius")
+        if object_radius is None:
+            object_radius = params.get("objectRadius") or 2.5
+        explore_margin = payload.get("explore_margin")
+        if explore_margin is None:
+            explore_margin = params.get("exploreMargin")
+        if explore_margin is None:
+            explore_margin = 2.0
+        novel = payload.get("novel_object") or params.get("novelObject") or "B"
+        models_dir = workspace_models_dir()
+        if not os.path.isdir(models_dir):
+            install = find_install()
+            if install:
+                models_dir = install["models_dir"]
+        return RodentFlowLiveConfig(
+            task=str(payload.get("task") or "open_field"),
+            phase=str(payload.get("phase") or ""),
+            animals=int(self._rf_animals_spin.value()),
+            coat=str(self._rf_coat_combo.currentData() or "dark"),
+            provider=str(self._rf_provider_combo.currentData() or "DML"),
+            stride=int(self._rf_stride_spin.value()),
+            grayscale=bool(self._rf_gray_check.isChecked()),
+            calibration=payload.get("calibration"),
+            params=payload.get("params"),
+            zones=payload.get("zones") or [],
+            pixels_per_cm=payload.get("pixels_per_cm"),
+            region=payload.get("region"),
+            model_dir=models_dir,
+            object_count=int(payload.get("object_count") or 2),
+            novel_object=str(novel),
+            object_radius=float(object_radius),
+            explore_margin=float(explore_margin),
+        )
 
     def _browse_model(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -764,24 +1198,66 @@ class RecordTab(QWidget):
         cam = self._current_camera()
         if cam is None:
             return None
-        cap = open_camera(cam["index"], width, height, fps)
-        if cap is None:
-            return None
-        try:
-            ok, frame = cap.read()
-            if not ok or frame is None:
+        # A running preview already holds the camera. Opening a second DSHOW
+        # capture on the same device can fail outright or throw from cap.set
+        # ("Unknown C++ exception from OpenCV code"), so reuse the frame the
+        # preview is already showing — as long as it was opened with the
+        # current resolution/fps (if the user changed either since starting
+        # the preview, fall through and reopen at the new mode).
+        if (self._preview_thread is not None
+                and self._preview_thread.isRunning()
+                and self._last_preview_frame is not None
+                and self._preview_mode == (width, height, fps)):
+            return self._last_preview_frame.copy()
+
+        # No preview frame yet: temporarily release the device so our own
+        # capture can open, then restart the preview afterwards.
+        preview_was_running = (self._preview_thread is not None
+                               and self._preview_thread.isRunning())
+        if preview_was_running:
+            if not self._stop_preview():
                 return None
-            # Always use the camera's ACTUAL delivered size (not the requested
-            # one) so the snapshot exactly matches what recording captures —
-            # otherwise the ROI auto-fit runs on a stretched image when the
-            # camera ignores the requested mode, producing a non-standard cross.
-            props = get_native_props(cap)
-            width, height = props["width"], props["height"]
-            if frame.shape[1] != width or frame.shape[0] != height:
-                frame = cv2.resize(frame, (width, height))
-            return frame
+        try:
+            cap = open_camera(cam["index"], width, height, fps)
+            if cap is None:
+                return None
+            try:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    return None
+                # Always use the camera's ACTUAL delivered size (not the
+                # requested one) so the snapshot exactly matches what
+                # recording captures — otherwise the ROI auto-fit runs on a
+                # stretched image when the camera ignores the requested mode,
+                # producing a non-standard cross.
+                props = get_native_props(cap)
+                width, height = props["width"], props["height"]
+                if width > 0 and height > 0 and (
+                        frame.shape[1] != width or frame.shape[0] != height):
+                    frame = cv2.resize(frame, (width, height))
+                return frame
+            except Exception as exc:
+                self._append_log(
+                    f"Could not grab a frame from camera {cam['index']}: {exc}")
+                return None
+            finally:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
         finally:
-            cap.release()
+            if preview_was_running and self._thread is None:
+                self._start_preview()
+
+    def _release_camera(self) -> None:
+        """Release any GUI-owned capture and clear the reference."""
+        cap = self._cap
+        self._cap = None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
 
     # -- recording ----------------------------------------------------------
 
@@ -833,35 +1309,20 @@ class RecordTab(QWidget):
     def _save_live_roi(self, spec, payload, out_path: str) -> None:
         try:
             path = out_path + ROI_SUFFIX
-            data = {"paradigm": spec.id,
-                    "videos": [os.path.basename(out_path)],
-                    "roi": spec.roi_payload_to_dict(payload)}
+            data = {"paradigm": spec.id, "roi": spec.roi_payload_to_dict(payload)}
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             self._append_log(f"Saved live ROI -> {os.path.basename(path)}")
         except Exception as exc:
             self._append_log(f"Could not save live ROI: {exc}")
 
-    def _start_recording(self) -> None:
-        if self._thread is not None and self._thread.isRunning():
-            return
-        # Free the camera for the recording thread (it opens its own capture).
-        if self._preview_thread is not None and self._preview_thread.isRunning():
-            self._stop_preview()
-        self._stop_timer = None
+    def _open_recording_capture(self, width: int, height: int, fps: float):
+        """Open capture AFTER model warmup/calibration so no stale frames queue.
 
-        out_path = self._resolve_output_path()
-        if out_path is None:
-            return
-        self._output_path = out_path
-        self._live_result = None
-        self._clear_live_results()
-
-        width, height = _parse_resolution(self._res_combo.currentText())
-        fps = _parse_fps(self._fps_combo.currentText())
-
+        Returns ``(cap, frame_source, width, height, fps)`` or None on failure.
+        On real hardware ``self._cap`` holds ``cap`` until handed to the worker.
+        """
         if self._test_source:
-            # Synthetic source: fixed 640x480@30 unless overridden.
             if width <= 0:
                 width = 640
             if height <= 0:
@@ -869,39 +1330,95 @@ class RecordTab(QWidget):
             if fps <= 0:
                 fps = 30.0
             source = SyntheticFrameSource(width=width, height=height, fps=fps)
-            self._cap = None
-            frame_source = source
+            self._release_camera()
+            self._append_log(f"Synthetic source: {width}x{height} @ {fps:.0f} fps")
+            return None, source, width, height, fps
+
+        cam = self._current_camera()
+        if cam is None:
+            self._append_log("Error: no camera selected.")
+            return None
+        self._release_camera()
+        cap = open_camera(cam["index"], width, height, fps)
+        if cap is None:
             self._append_log(
-                f"Synthetic source: {width}x{height} @ {fps:.0f} fps")
-        else:
-            cam = self._current_camera()
-            if cam is None:
-                self._append_log("Error: no camera selected.")
-                return
-            self._cap = open_camera(cam["index"], width, height, fps)
-            if self._cap is None:
-                self._append_log(
-                    f"Error: cannot open camera {cam['index']}. "
-                    "It may be in use by another application.")
-                return
-            props = get_native_props(self._cap)
-            if width <= 0 or height <= 0 or (
-                    props["width"] != width or props["height"] != height):
-                # Camera didn't deliver the requested mode — record at its
-                # actual size so the frames match the calibration snapshot
-                # exactly (no aspect-ratio stretch / ROI deformation).
-                width, height = props["width"], props["height"]
+                f"Error: cannot open camera {cam['index']}. "
+                "It may be in use by another application.")
+            return None
+        self._cap = cap
+        try:
+            props = get_native_props(cap)
+            if props["width"] > 0 and props["height"] > 0:
+                if width <= 0 or height <= 0 or (
+                        props["width"] != width or props["height"] != height):
+                    # Camera didn't deliver the requested size — use its
+                    # actual frame size so frames match ROI geometry.
+                    width, height = props["width"], props["height"]
+            if width <= 0 or height <= 0:
+                width = props["width"] if props["width"] > 0 else 640
+                height = props["height"] if props["height"] > 0 else 480
+            width = max(2, int(width) - (int(width) % 2))
+            height = max(2, int(height) - (int(height) % 2))
             if fps <= 0:
                 fps = props["fps"] or 30.0
-            frame_source = None
+            if fps <= 0:
+                fps = 30.0
+            fourcc_note = f", {props['fourcc']}" if props.get("fourcc") else ""
             self._append_log(
-                f"Camera {cam['index']} opened: {width}x{height} @ {fps:.0f} fps")
+                f"Camera {cam['index']} opened: {width}x{height} @ {fps:.0f} fps"
+                f"{fourcc_note}")
+            return cap, None, width, height, fps
+        except Exception as exc:
+            self._append_log(f"Error preparing camera {cam['index']}: {exc}")
+            self._release_camera()
+            return None
 
-        if fps <= 0:
-            fps = 30.0
+    def _start_recording(self) -> None:
+        if self._thread is not None:
+            return
+        if self._preview_thread is not None and not self._stop_preview():
+            self._append_log(
+                "Cannot start recording until preview releases the camera.")
+            return
+        self._release_camera()
+        if self._stop_timer is not None:
+            self._stop_timer.stop()
+            self._stop_timer = None
+        self._pending_autostop_ms = None
+        self._paused_autostop_remaining_ms = None
+        self._stop_requested_ui = False
+        self._in_shutdown = False
 
-        # Resolve live analysis: model preloaded + ROI calibrated -> analyze.
+        out_path = self._resolve_output_path()
+        if out_path is None:
+            return
+        self._output_path = out_path
+        paradigm_tag = self._tag_from_combo()
+        tag_live_spec = self._live_spec
+        self._live_result = None
+        self._clear_live_results()
+
+        width, height = _parse_resolution(self._res_combo.currentText())
+        fps = _parse_fps(self._fps_combo.currentText())
+
+        if self._rf_mode:
+            rf_config = self._resolve_rf_config()
+            if rf_config is None:
+                self._release_camera()
+                return
+            opened = self._open_recording_capture(width, height, fps)
+            if opened is None:
+                return
+            cap, frame_source, width, height, fps = opened
+            self._rf_begin(out_path, width, height, fps, frame_source,
+                           video_capture=cap, rf_config=rf_config)
+            return
+
+        # Resolve live analysis (model preloaded + warmed + ROI calibrated)
+        # BEFORE opening the camera, so the camera never sits unread buffering
+        # stale pre-start frames during model load/warmup.
         live_spec = self._live_spec
+        payload = None
         if live_spec is not None:
             model_path = resolve_model_path(self._model_edit.text().strip())
             if not model_path or not os.path.isfile(model_path):
@@ -914,9 +1431,9 @@ class RecordTab(QWidget):
                     self, "ROI required",
                     "Calibrate the ROI first — or pick 'None (record only)' "
                     "to record without live analysis.")
+                self._release_camera()
                 return
             else:
-                # Preload (or reuse cached) model before recording begins.
                 self._status_label.setText(
                     f"Loading model ({live_spec.abbr})…")
                 QApplication.processEvents()
@@ -928,10 +1445,18 @@ class RecordTab(QWidget):
                         "Recording without live analysis.")
                     live_spec = None
                 else:
+                    warmup_model(self._model, (height or 480, width or 640),
+                                 self._conf_spin.value())
                     payload = self._rekey_live_payload(
                         live_spec, self._live_roi_payload,
                         self._live_roi_ref, out_path)
                     self._save_live_roi(live_spec, payload, out_path)
+
+        opened = self._open_recording_capture(width, height, fps)
+        if opened is None:
+            self._release_camera()
+            return
+        cap, frame_source, width, height, fps = opened
 
         self._paused = False
         self._had_error = False
@@ -939,7 +1464,7 @@ class RecordTab(QWidget):
 
         if live_spec is not None:
             self._thread = LiveAnalysisThread(
-                video_capture=self._cap, output_path=out_path,
+                video_capture=cap, output_path=out_path,
                 width=width, height=height, fps=fps,
                 spec=live_spec, roi_payload=payload,
                 model=self._model,
@@ -951,31 +1476,149 @@ class RecordTab(QWidget):
             self._thread.session_finished.connect(self._on_session_finished)
         else:
             self._thread = RecordingThread(
-                video_capture=self._cap, output_path=out_path,
+                video_capture=cap, output_path=out_path,
                 width=width, height=height, fps=fps,
                 frame_source=frame_source,
                 arduino=self._arduino_option(), parent=self)
-        self._thread.preview_frame.connect(self._preview.set_frame)
-        self._thread.frame_written.connect(self._on_frame_written)
-        self._thread.state_changed.connect(self._on_state_changed)
-        self._thread.log.connect(self._append_log)
-        self._thread.error.connect(self._on_error)
-        self._thread.low_disk.connect(self._on_low_disk)
-        self._thread.finished.connect(self._on_thread_finished)
+        # Ownership of cap (and its release) belongs to the worker now.
+        self._cap = None
+        self._wire_recording_thread(self._thread, out_path, width, height, fps,
+                                    live_spec, payload,
+                                    paradigm_tag=paradigm_tag)
+        self._active_session["offer_analyze"] = (
+            tag_live_spec is None and live_spec is None)
+        self._thread.start()
 
-        # Timed auto-stop: stop the recording cleanly after the set duration.
+    def _wire_recording_thread(self, thread, out_path: str, width: int, height: int,
+                               fps: float, live_spec, payload,
+                               paradigm_tag, rf_mode: bool = False) -> None:
+        self._active_session = {
+            "thread": thread,
+            "path": out_path,
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "live_spec": live_spec,
+            "roi_payload": payload,
+            "paradigm": paradigm_tag,
+            "rf_mode": rf_mode,
+            "finalized": False,
+        }
+        thread.preview_frame.connect(self._preview.set_frame)
+        thread.frame_written.connect(self._on_frame_written)
+        thread.state_changed.connect(self._on_state_changed)
+        thread.log.connect(self._append_log)
+        thread.error.connect(self._on_error)
+        thread.low_disk.connect(self._on_low_disk)
+        thread.finished.connect(
+            partial(self._on_thread_finished, thread_obj=thread))
+
+        # Auto-stop countdown starts when worker reports 'recording' (after
+        # pre-roll/writer open), so requested duration = active recording time.
         if self._autostop_check.isChecked():
             t = self._duration_edit.time()
             duration_ms = (t.hour() * 3600 + t.minute() * 60 + t.second()) * 1000
             if duration_ms > 0:
-                self._stop_timer = QTimer(self)
-                self._stop_timer.setSingleShot(True)
-                self._stop_timer.timeout.connect(self._stop_recording)
-                self._stop_timer.start(duration_ms)
+                self._pending_autostop_ms = duration_ms
                 self._append_log(
                     f"Auto-stop in {format_duration(duration_ms / 1000.0)}.")
 
+    def _resolve_rf_config(self):
+        config = self._rf_live_config()
+        if config is None:
+            self._rf_calibrate()
+            config = self._rf_live_config()
+        if config is None:
+            QMessageBox.information(
+                self, "Calibration required",
+                "Calibrate the RodentFlow task/arena first.")
+            return None
+        if not config.calibration:
+            QMessageBox.information(
+                self, "Calibration required",
+                "The RodentFlow setup has no calibration.")
+            return None
+        return config
+
+    def _rf_begin(self, out_path: str, width: int, height: int, fps: float,
+                  frame_source, video_capture=None, rf_config=None) -> None:
+        config = rf_config if rf_config is not None else self._resolve_rf_config()
+        if config is None:
+            self._release_camera()
+            if video_capture is not None:
+                try:
+                    video_capture.release()
+                except Exception:
+                    pass
+            return
+
+        # Keep a copy of the calibration next to the video for reproducibility.
+        stem, _ = os.path.splitext(out_path)
+        try:
+            with open(stem + ".rodentflow_session.json", "w",
+                      encoding="utf-8") as handle:
+                json.dump({
+                    "task": config.task, "phase": config.phase,
+                    "calibration": config.calibration, "params": config.params,
+                    "object_count": config.object_count,
+                    "novel_object": config.novel_object,
+                    "object_radius": config.object_radius,
+                    "explore_margin": config.explore_margin,
+                    "inference": config.settings(),
+                }, handle, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+        for key, value in (
+                ("rodentflow_live_provider",
+                 str(self._rf_provider_combo.currentData() or "DML")),
+                ("rodentflow_live_stride", int(self._rf_stride_spin.value())),
+                ("rodentflow_live_grayscale", bool(self._rf_gray_check.isChecked()))):
+            self._config.set(key, value)
+        self._config.save()
+
+        self._paused = False
+        self._had_error = False
+        self._output_duration = 0.0
+        self._status_label.setText("Loading RodentFlow model…")
+        self._rf_metrics_label.setText("—")
+        self._rf_backend_label.setText("Backend: starting…")
+        self._rf_backend_label.setStyleSheet(
+            f"color: {COLORS['text_secondary']};")
+
+        self._thread = RodentFlowLiveThread(
+            video_capture=video_capture, output_path=out_path,
+            width=width, height=height, fps=fps, config=config,
+            frame_source=frame_source,
+            arduino=self._arduino_option(), parent=self)
+        self._thread.metrics_ready.connect(self._on_rf_metrics)
+        self._thread.backend_ready.connect(self._on_rf_backend)
+        self._thread.session_finished.connect(self._on_session_finished)
+        self._cap = None
+        self._wire_recording_thread(self._thread, out_path, width, height, fps,
+                                    None, None, "rodentflow", rf_mode=True)
         self._thread.start()
+
+    def _on_rf_metrics(self, metrics: dict) -> None:
+        try:
+            self._rf_metrics_label.setText(
+                "\n".join(f"{key}: {value}" for key, value in metrics.items()))
+        except Exception:
+            pass
+
+    def _on_rf_backend(self, label: str) -> None:
+        self._rf_backend_label.setText("Backend: {}".format(label))
+        color = COLORS["success"] if "GPU" in label else COLORS["warning"]
+        self._rf_backend_label.setStyleSheet(f"color: {color};")
+
+    def _rf_provider_changed(self) -> None:
+        if not hasattr(self, "_rf_backend_label"):
+            return
+        self._rf_backend_label.setText(
+            "Backend: {} (set on start)".format(
+                self._rf_provider_combo.currentText()))
+        self._rf_backend_label.setStyleSheet(
+            f"color: {COLORS['text_secondary']};")
 
     def _toggle_pause(self) -> None:
         if self._thread is None:
@@ -985,15 +1628,29 @@ class RecordTab(QWidget):
             self._paused = False
             self._pause_btn.setText("Pause")
             self._append_log("Recording resumed.")
+            if self._paused_autostop_remaining_ms:
+                if self._stop_timer is None:
+                    self._stop_timer = QTimer(self)
+                    self._stop_timer.setSingleShot(True)
+                    self._stop_timer.timeout.connect(self._stop_recording)
+                self._stop_timer.start(self._paused_autostop_remaining_ms)
+            self._paused_autostop_remaining_ms = None
         else:
             self._thread.pause()
             self._paused = True
             self._pause_btn.setText("Resume")
             self._append_log("Recording paused.")
+            if self._stop_timer is not None and self._stop_timer.isActive():
+                self._paused_autostop_remaining_ms = max(
+                    1, self._stop_timer.remainingTime())
+                self._stop_timer.stop()
 
     def _stop_recording(self) -> None:
         if self._thread is None:
             return
+        self._stop_requested_ui = True
+        self._pending_autostop_ms = None
+        self._paused_autostop_remaining_ms = None
         if self._stop_timer is not None:
             self._stop_timer.stop()
             self._stop_timer = None
@@ -1005,22 +1662,46 @@ class RecordTab(QWidget):
     # -- thread slots -------------------------------------------------------
 
     def _on_frame_written(self, count: int) -> None:
-        self._output_duration = count / max(self._thread_fps(), 1.0)
+        fps = max(self._thread_fps(), 1.0)
+        shown = count / fps
+        if self._thread is not None:
+            active = float(getattr(self._thread, "elapsed_sec", 0.0) or 0.0)
+            if active > 0:
+                shown = active
+        self._output_duration = shown
         text = (f"Recording… {count} frames "
-                f"({format_duration(self._output_duration)})")
+                f"({format_duration(shown)})")
         if self._stop_timer is not None and self._stop_timer.isActive():
             text += f" — stop in {format_duration(self._stop_timer.remainingTime() / 1000.0)}"
         self._status_label.setText(text)
 
     def _thread_fps(self) -> float:
-        return float(getattr(self._thread, "fps", 30.0) or 30.0)
+        t = self._thread
+        if t is None and self._active_session is not None:
+            t = self._active_session.get("thread")
+        return float(getattr(t, "fps", 30.0) or 30.0)
 
     def _on_state_changed(self, state: str) -> None:
         if state == "recording":
             self._record_btn.setEnabled(False)
             self._pause_btn.setEnabled(True)
-            self._stop_btn.setEnabled(True)
+            self._stop_btn.setEnabled(not self._stop_requested_ui)
+            if hasattr(self, "_rf_calibrate_btn"):
+                self._rf_calibrate_btn.setEnabled(False)
             self._status_label.setText("Recording…")
+            # Start the auto-stop countdown now that writer + capture are up,
+            # unless user already pressed Stop during startup.
+            if self._pending_autostop_ms and not self._stop_requested_ui:
+                duration_ms = self._pending_autostop_ms
+                self._pending_autostop_ms = None
+                if self._stop_timer is not None:
+                    self._stop_timer.stop()
+                self._stop_timer = QTimer(self)
+                self._stop_timer.setSingleShot(True)
+                self._stop_timer.timeout.connect(self._stop_recording)
+                self._stop_timer.start(duration_ms)
+            elif self._stop_requested_ui:
+                self._pending_autostop_ms = None
 
     def _on_error(self, message: str) -> None:
         self._had_error = True
@@ -1029,6 +1710,7 @@ class RecordTab(QWidget):
 
     def _on_low_disk(self, message: str) -> None:
         self._append_log(f"Warning: {message}")
+        self._status_label.setText(f"Low disk warning: {message}")
 
     def _on_live_metrics(self, metrics: dict) -> None:
         # Qt slots must never raise; this one only formats text.
@@ -1042,16 +1724,45 @@ class RecordTab(QWidget):
         # Qt slots must never raise: PyQt turns an uncaught exception into a
         # qFatal -> abort, killing the whole app. Guard the body and report.
         try:
-            self._finalize_live_result(result, video_path)
+            s = self._active_session or {}
+            if s.get("rf_mode", self._rf_mode):
+                self._finalize_rf_result(result, video_path)
+            else:
+                self._finalize_live_result(result, video_path)
         except Exception as exc:
             import traceback
             self._append_log(f"Error rendering live results: {exc}")
             self._append_log(traceback.format_exc())
 
+    def _finalize_rf_result(self, result, video_path: str) -> None:
+        self._live_result = result
+        self._live_result_path = video_path
+        self._live_spec = None
+        self._live_frame_shape = None
+        self._redraw_live_plots()
+        self._populate_live_table(result.summary_row())
+        self._excel_btn.setEnabled(True)
+        self._chart_btn.setEnabled(True)
+        self._traj_color_btn.setEnabled(True)
+        self._heat_cmap_combo.setEnabled(True)
+        self._append_log(
+            "RodentFlow analysis complete: {} metrics, {} frames. "
+            "Run folder: {}".format(
+                len(result.metrics), len(result.frames), result.run_dir))
+        if self._rf_session and (self._rf_session.get("task") ==
+                                 "novel_object_recognition"):
+            self._append_log(
+                "RodentFlow full metrics cover A/B only; live objects: {} "
+                "({}).".format(
+                    self._rf_session.get("object_count") or 2,
+                    os.path.join(result.run_dir, "rodentflow_objects.csv")))
+        self._status_label.setText("Recording saved — RodentFlow analysis done.")
+
     def _finalize_live_result(self, result, video_path: str) -> None:
         self._live_result = result
         self._live_result_path = video_path
-        spec = self._live_spec
+        s = self._active_session or {}
+        spec = s.get("live_spec") or self._live_spec
         if spec is None:
             return
         frame_shape = None
@@ -1103,6 +1814,17 @@ class RecordTab(QWidget):
         Guarded: called from Qt slots (color changes) after a session finished.
         """
         try:
+            if self._rf_mode:
+                if self._live_result is None:
+                    return
+                positions = self._live_result.positions
+                draw_trajectory(
+                    self._traj_canvas, positions, line_color=self._traj_color,
+                    title="RodentFlow — Trajectory")
+                draw_heatmap(
+                    self._heat_canvas, positions, colormap=self._heat_cmap,
+                    title="RodentFlow — Heatmap")
+                return
             if self._live_result is None or self._live_spec is None:
                 return
             spec = self._live_spec
@@ -1150,10 +1872,14 @@ class RecordTab(QWidget):
             self._table.setItem(0, col, QTableWidgetItem(str(row.get(key, ""))))
         self._table.resizeColumnsToContents()
 
-    def _on_thread_finished(self) -> None:
+    def _on_thread_finished(self, thread_obj=None) -> None:
         # Qt slots must never raise: PyQt turns an uncaught exception into a
         # qFatal -> abort, killing the whole app. Guard the body and report.
         try:
+            # Ignore stale 'finished' from an earlier thread (e.g. delivered
+            # inside a nested modal dialog loop after a new session started).
+            if thread_obj is not None and thread_obj is not self._thread:
+                return
             self._finalize_recording()
         except Exception as exc:
             import traceback
@@ -1161,51 +1887,101 @@ class RecordTab(QWidget):
             self._append_log(traceback.format_exc())
 
     def _finalize_recording(self) -> None:
+        s = self._active_session or {}
+        if s.get("finalized"):
+            return
+        s["finalized"] = True
+
+        self._pending_autostop_ms = None
+        self._paused_autostop_remaining_ms = None
+        self._stop_requested_ui = False
         if self._stop_timer is not None:
             self._stop_timer.stop()
             self._stop_timer = None
         self._record_btn.setEnabled(True)
         self._pause_btn.setEnabled(False)
         self._stop_btn.setEnabled(False)
+        if hasattr(self, "_rf_calibrate_btn"):
+            self._rf_calibrate_btn.setEnabled(True)
         self._pause_btn.setText("Pause")
         self._paused = False
-        if self._had_error:
-            self._status_label.setText("Recording ended with an error.")
-        else:
-            self._status_label.setText("Recording saved.")
 
-        # Register in the library.
-        if self._output_path and os.path.isfile(self._output_path):
-            size = os.path.getsize(self._output_path)
+        thread_obj = s.get("thread") or self._thread
+        path = s.get("path") or self._output_path
+        frames_written = int(getattr(thread_obj, "frames_written", 0) or 0)
+        info = probe_video(path) if path else probe_video("")
+
+        if (frames_written > 0 and info["opened"]
+                and info["frame_count"] > 0 and info["width"] > 0
+                and info["height"] > 0 and info["size_bytes"] > 0):
+            duration_sec = info["duration_sec"] or (
+                info["frame_count"] / info["fps"] if info["fps"] > 0 else 0.0)
+            fps_val = info["fps"] or self._thread_fps()
+            self._output_duration = duration_sec
             status = STATUS_PARTIAL if self._had_error else "ok"
             self._library.register_recording(
-                self._output_path,
-                paradigm=self._tag_from_combo(),
-                duration_sec=self._output_duration,
-                fps=self._thread_fps(),
-                width=getattr(self._thread, "width", 0),
-                height=getattr(self._thread, "height", 0),
-                size_bytes=size, status=status)
-            self._append_log(f"Saved: {self._output_path}")
+                path,
+                paradigm=s.get("paradigm", self._tag_from_combo()),
+                duration_sec=duration_sec,
+                fps=fps_val,
+                width=info["width"],
+                height=info["height"],
+                size_bytes=info["size_bytes"], status=status)
+            self._append_log(
+                f"Saved: {path} ({duration_sec:.2f}s video, {info['frame_count']} "
+                f"frames @ {fps_val:.2f} fps, codec {info.get('fourcc') or '-'})")
+            if self._had_error:
+                self._status_label.setText(
+                    "Recording ended early — partial video saved and playable.")
+            else:
+                self._status_label.setText("Recording saved.")
 
             # Only offer the offline Analyze tab when no live analysis ran
-            # (its results are already shown in-tab).
-            if (not self._had_error
-                    and self._live_spec is None
+            # (its results are already shown in-tab), and never mid-shutdown.
+            if (not self._had_error and not self._in_shutdown
+                    and s.get("offer_analyze",
+                              s.get("live_spec") is None and not s.get("rf_mode"))
                     and self._config.get("ask_analyze_after_record")):
-                self.analyze_requested.emit([self._output_path])
+                self.analyze_requested.emit([path])
+        else:
+            self._append_log(
+                f"Recording produced no playable video to register "
+                f"({path}, frames written: {frames_written}, "
+                f"file size: {info.get('size_bytes', 0)} bytes).")
+            if self._had_error:
+                self._status_label.setText(
+                    "Recording stopped with error — no video frames saved.")
+            else:
+                self._status_label.setText(
+                    "Recording stopped before any frames were written.")
 
         self._thread = None
-        if self._cap is not None and not self._keep_cam_check.isChecked():
-            try:
-                self._cap.release()
-            except Exception:
-                pass
-            self._cap = None
+        self._release_camera()
 
     # -- export -------------------------------------------------------------
 
     def _export_live_excel(self) -> None:
+        if self._rf_mode:
+            if self._live_result is None:
+                return
+            out_dir = self._config.get("export_dir") or ""
+            default_path = os.path.join(
+                out_dir or os.path.expanduser("~"),
+                default_filename("RodentFlow"))
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export Excel", default_path, "Excel files (*.xlsx)")
+            if not path:
+                return
+            try:
+                save = export_batch_excel(
+                    path, [self._live_result.summary_row()],
+                    per_video_trajectories={
+                        self._live_result.video_name:
+                            self._live_result.trajectory_dataframe()})
+                self._append_log(f"Excel exported -> {save}")
+            except Exception as exc:
+                QMessageBox.critical(self, "Export failed", str(exc))
+            return
         if self._live_result is None or self._live_spec is None:
             return
         spec = self._live_spec
@@ -1250,16 +2026,51 @@ class RecordTab(QWidget):
     def _append_log(self, message: str) -> None:
         self._log.append(message)
 
-    def shutdown(self) -> None:
-        """Stop any running recording/preview (called on window close)."""
-        if self._preview_thread is not None and self._preview_thread.isRunning():
-            self._preview_thread.stop()
-            self._preview_thread.wait(2000)
-        if self._thread is not None and self._thread.isRunning():
-            self._thread.stop()
-            self._thread.wait(5000)
+    def shutdown(self) -> bool:
+        """Stop any running recording/preview and finalize files (window close).
+
+        Pumps Qt events while waiting so ``session_finished`` / ``finished``
+        slots run (registering the video and writing sidecars) BEFORE the
+        window and its child QThreads are destroyed.  Returns False if a
+        thread refuses to stop — the caller must then keep the window open
+        instead of destroying a running QThread (which corrupts MP4 moov).
+        """
+        self._in_shutdown = True
+        if self._preview_thread is not None:
+            if not self._stop_preview():
+                self._in_shutdown = False
+                return False
+
+        thread = self._thread
+        if thread is not None:
+            if thread.isRunning():
+                timeout_s = (60.0 if isinstance(thread, RodentFlowLiveThread)
+                             else 30.0)
+                self._stop_recording()
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    QApplication.processEvents()
+                    if self._thread is None or not thread.isRunning():
+                        break
+                    thread.wait(50)
+                # Deliver queued session_finished/finished signals.
+                for _ in range(10):
+                    QApplication.processEvents()
+                    if self._thread is None:
+                        break
+            if thread.isRunning():
+                self._append_log(
+                    "Recording is still finalizing; close request postponed.")
+                self._in_shutdown = False
+                return False
+            if self._thread is not None:
+                # Thread finished but finished-slot not processed yet.
+                self._finalize_recording()
+
         if self._stop_timer is not None:
             self._stop_timer.stop()
             self._stop_timer = None
+        self._release_camera()
         self._destroy_arduino()
         clear_model_cache()
+        return True

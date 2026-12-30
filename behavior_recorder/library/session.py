@@ -14,12 +14,13 @@ from datetime import datetime
 from typing import List, Optional
 
 # Valid paradigm tags. ``None`` means untagged.
-PARADIGMS = ("epm", "oft", "barnes", "nor")
+PARADIGMS = ("epm", "oft", "barnes", "nor", "rodentflow")
 PARADIGM_LABELS = {
     "epm": "EPM",
     "oft": "OFT",
     "barnes": "Barnes",
     "nor": "NOR",
+    "rodentflow": "RF",
 }
 
 # Valid statuses.

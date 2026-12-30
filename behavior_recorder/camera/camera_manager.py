@@ -22,8 +22,9 @@ def enumerate_cameras(max_index: int = 8) -> List[Dict]:
     """
     cameras: List[Dict] = []
     for i in range(max_index):
-        cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
+        cap = None
         try:
+            cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
             if not cap.isOpened():
                 continue
             ok, _ = cap.read()
@@ -36,8 +37,16 @@ def enumerate_cameras(max_index: int = 8) -> List[Dict]:
                 "native_h": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
                 "native_fps": float(cap.get(cv2.CAP_PROP_FPS) or 0.0),
             })
+        except Exception:
+            # A half-initialized or vanishing device can raise from open/read
+            # ("Unknown C++ exception from OpenCV code"); skip that index.
+            continue
         finally:
-            cap.release()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
     return cameras
 
 
@@ -47,24 +56,68 @@ def open_camera(index: int, width: int = 0, height: int = 0,
 
     ``width``/``height``/``fps`` of 0 mean "do not request" (keep native).
     Returns an opened capture, or ``None`` if the device cannot be opened.
+
+    The mode requests are **best-effort**: some DirectShow devices raise an
+    OpenCV exception (``Unknown C++ exception from OpenCV code``) from
+    ``cap.set`` when the mode is unsupported, the device is busy, or it is a
+    virtual camera — instead of returning ``False``. A failed property set
+    must not turn a usable camera into a crash, so it is ignored and the
+    caller falls back to whatever mode the device delivers (callers use
+    ``get_native_props`` for the effective size/fps).
     """
-    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap.release()
+    try:
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    except Exception:
         return None
-    if width > 0:
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    if height > 0:
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    if fps > 0:
-        cap.set(cv2.CAP_PROP_FPS, fps)
-    return cap
+    if not cap.isOpened():
+        try:
+            cap.release()
+        except Exception:
+            pass
+        return None
+    try:
+        # Ask for MJPG before resolution/fps: uncompressed YUY2 at 1280x720
+        # often tops out at 10 fps over USB bandwidth, whereas MJPG lets the
+        # same sensor stream at 30 fps.  Best-effort like every mode request.
+        try:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        except Exception:
+            pass
+        for prop, value in ((cv2.CAP_PROP_FRAME_WIDTH, width),
+                            (cv2.CAP_PROP_FRAME_HEIGHT, height),
+                            (cv2.CAP_PROP_FPS, fps)):
+            if value <= 0:
+                continue
+            try:
+                cap.set(prop, value)
+            except Exception:
+                pass
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
+            return None
+        return cap
+    except Exception:
+        try:
+            cap.release()
+        except Exception:
+            pass
+        return None
 
 
 def get_native_props(cap: cv2.VideoCapture) -> Dict:
-    """Return the capture's effective frame size/fps after opening."""
-    return {
-        "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-        "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-        "fps": float(cap.get(cv2.CAP_PROP_FPS) or 0.0),
-    }
+    """Return the capture's effective frame size/fps/fourcc after opening."""
+    try:
+        code = int(cap.get(cv2.CAP_PROP_FOURCC) or 0)
+        fourcc = "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4)) \
+            if code > 0 else ""
+        return {
+            "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            "fps": float(cap.get(cv2.CAP_PROP_FPS) or 0.0),
+            "fourcc": fourcc.strip(),
+        }
+    except Exception:
+        return {"width": 0, "height": 0, "fps": 0.0, "fourcc": ""}

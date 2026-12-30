@@ -26,6 +26,18 @@ DEFAULTS = {
     "arduino_port": "",        # "" = auto-detect first available COM port
     "arduino_baud": 115200,
     "arduino_pulse_ms": 10,
+    # RodentFlow integration (Microsoft Store app, imported run folders).
+    "rodentflow_work_folder": "",       # "" = read the app's own settings
+    "rodentflow_last_results_dir": "",  # remembered run folder in the RF tab
+    # RodentFlow live recording (ONNX + ABI engine).
+    "rodentflow_live_task": "open_field",
+    "rodentflow_live_phase": "",
+    "rodentflow_live_animals": 1,
+    "rodentflow_live_coat": "dark",
+    "rodentflow_live_provider": "DML",
+    "rodentflow_live_stride": 1,
+    "rodentflow_live_grayscale": True,
+    "rodentflow_live_session_path": "",
 }
 
 RESOLUTIONS = ["640x480", "1280x720", "1920x1080", "Native"]

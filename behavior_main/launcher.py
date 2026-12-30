@@ -51,6 +51,13 @@ MODULE_REGISTRY = [
         'desc': 'Immobility/struggling via background subtraction + optical-flow motion scoring',
         'color': '#f472b6',
     },
+    {
+        'id': 'rodentflow',
+        'name': 'RodentFlow (Windows)',
+        'abbr': 'RF',
+        'desc': 'Launch the installed RodentFlow app and import its 27-task analysis results',
+        'color': '#22d3ee',
+    },
 ]
 
 
@@ -228,6 +235,9 @@ class LauncherWindow(QMainWindow):
             elif module_id == 'fst':
                 from modules.fst.fst_widget import FSTWidget
                 return FSTWidget(self)
+            elif module_id == 'rodentflow':
+                from modules.rodentflow.rodentflow_widget import RodentFlowWidget
+                return RodentFlowWidget(self)
         except ImportError:
             return self._build_placeholder(module_id)
         return None

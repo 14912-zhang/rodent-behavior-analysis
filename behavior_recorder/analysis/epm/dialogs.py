@@ -61,8 +61,6 @@ class ROICalibrationDialog(QDialog):
         self._manual_capture = False
         self._manual_step = 0
         self.manual_points_rel = []  # [center, N, S, W, E] relative coords
-        self._manual_cross_active = False  # base ROI built from a manual cross
-        self._manual_frame_shape = None    # frame the cross was clicked on
         self._setup_ui()
         self._update_nav_buttons()
         self._update_image()
@@ -315,7 +313,7 @@ class ROICalibrationDialog(QDialog):
         help_text = QTextEdit()
         help_text.setReadOnly(True)
         help_text.setMaximumHeight(120)
-        help_text.setText("Steps:\n1. Click maze center\n2. Click scale bar endpoints (optional)\n3. Adjust ROI with mouse drag or spinboxes\n4. Use Previous/Next Video to preview ROI on all videos\n5. Click 'Apply ROI to All' to copy current settings to all videos\n6. Preview and confirm\n7. Note: segmentation Auto Fit has no physical scale (distances stay in px)\n\nMouse: View=scroll zoom, Scale=drag up/down, Rotate=drag left/right")
+        help_text.setText("Steps:\n1. Click maze center\n2. Click scale bar endpoints (optional)\n3. Adjust ROI with mouse drag or spinboxes\n4. Use Previous/Next Video to preview ROI on all videos\n5. Click 'Apply ROI to All' to copy current settings to all videos\n6. Preview and confirm\n\nMouse: View=scroll zoom, Scale=drag up/down, Rotate=drag left/right")
         right_layout.addWidget(help_text)
 
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -412,7 +410,6 @@ class ROICalibrationDialog(QDialog):
         mgr._calibration_frame_shape = (cal_h, cal_w)
         mgr.is_calibrated = True
         self.base_roi_manager = mgr
-        self._clear_manual_cross()
 
     def _update_preview(self):
         # Single unified path: pick this video's source ROI (per-video seg-fit
@@ -500,7 +497,6 @@ class ROICalibrationDialog(QDialog):
             self.step3_btn.setChecked(True)
             self.per_video_params = {}
             self.per_video_roi_managers = {}
-            self._clear_manual_cross()
             self._load_video_params(self.current_index)
             self._update_preview()
             self.status_label.setText(status)
@@ -745,14 +741,13 @@ class ROICalibrationDialog(QDialog):
         # store as this video's own ROI (per-video independent)
         self.per_video_roi_managers[self.current_index] = mgr
         self.base_roi_manager = mgr
-        self._clear_manual_cross()
         self.calibration_mode = "done"
         self.per_video_params.pop(self.current_index, None)
         self._load_video_params(self.current_index)
         self._update_preview()
         self.status_label.setText(
             f"Cross fit: angle={fit['angle_deg']:.1f}° IoU={fit['cross_iou']:.3f} "
-            f"arm_w={fit['arm_width']:.0f}px (current video, px units)")
+            f"arm_w={fit['arm_width']:.0f}px (current video)")
 
     def _auto_fit_all_videos(self):
         """Run segmentation cross-fit on every video, each getting its own ROI."""
@@ -788,25 +783,12 @@ class ROICalibrationDialog(QDialog):
         # use the current video's fit (or first success) as the base for preview/fallback
         self.base_roi_manager = self.per_video_roi_managers.get(
             self.current_index, first_mgr)
-        base_idx = (self.current_index if self.current_index in self.per_video_roi_managers
-                    else next(iter(self.per_video_roi_managers)))
-        self._clear_manual_cross()
         self.calibration_mode = "done"
         self.per_video_params.clear()
         self._load_video_params(self.current_index)
         self._update_preview()
         self.status_label.setText(
-            f"Auto-fit all: {success}/{n} videos fitted (per-video ROI, px units)")
-        missing = [os.path.basename(self.video_paths[i])
-                   for i in range(n) if i not in self.per_video_roi_managers]
-        if missing:
-            # Those videos have no fit of their own, so the worker falls back to
-            # the shared base ROI - make sure the user knows before trusting it.
-            QMessageBox.warning(
-                self, "Auto Fit All",
-                "Segmentation fit failed for:\n  " + "\n  ".join(missing)
-                + "\n\nThose videos will be analysed with the shared ROI of "
-                  f"{os.path.basename(self.video_paths[base_idx])}.")
+            f"Auto-fit all: {success}/{n} videos fitted (per-video ROI)")
 
     def _prev_video(self):
         if self.current_index > 0:
@@ -827,12 +809,6 @@ class ROICalibrationDialog(QDialog):
             return
         self.original_image = frame
         self.current_image = frame.copy()
-        if self._manual_capture:
-            # Pending manual points are frame-relative; carrying them across a
-            # video switch would mix two frames into one cross.
-            self._manual_capture = False
-            self._manual_step = 0
-            self.manual_points_rel = []
         h, w = frame.shape[:2]
         if self.center_point_rel:
             self.center_point = (int(self.center_point_rel[0] * w), int(self.center_point_rel[1] * h))
@@ -861,7 +837,6 @@ class ROICalibrationDialog(QDialog):
         self._manual_capture = True
         self._manual_step = 0
         self.manual_points_rel = []
-        self._manual_frame_shape = None  # new capture: bind to the frame in use
         self.calibration_mode = "manual"
         self.status_label.setText("Manual draw: " + self.MANUAL_STEPS[0])
 
@@ -880,35 +855,7 @@ class ROICalibrationDialog(QDialog):
         return "Manual draw: " + self.MANUAL_STEPS[step]
 
     def _finish_manual_cross(self):
-        if not self._build_manual_cross():
-            self._manual_capture = True
-            self._manual_step = 0
-            self.manual_points_rel = []
-            self.status_label.setText(
-                "Manual draw: points too close to the centre or overlapping - "
-                + self.MANUAL_STEPS[0])
-            return
-        self._manual_capture = False
-        self.calibration_mode = "done"
-        self.step3_btn.setChecked(True)
-        self.per_video_params = {}
-        self.per_video_roi_managers = {}
-        self._load_video_params(self.current_index)
-        self._update_preview()
-        mgr = self.base_roi_manager
-        self.status_label.setText(
-            f"Manual cross drawn: {len(mgr.zones)} zones, {mgr.scale_x:.4f} mm/px")
-
-    def _build_manual_cross(self):
-        """(Re)build the manual cross ROI from the clicked points plus the
-        current maze parameters (mm/px and zone geometry both depend on them).
-        Returns True on success, False when the points cannot form a cross."""
-        if len(self.manual_points_rel) < len(self.MANUAL_STEPS):
-            return False
-        if self._manual_frame_shape is None:
-            self._manual_frame_shape = self.original_image.shape[:2]
-            self._calibration_video_index = self.current_index
-        h, w = self._manual_frame_shape
+        h, w = self.original_image.shape[:2]
         pts = [(px * w, py * h) for px, py in self.manual_points_rel]
         center = np.array(pts[0], dtype=float)
         tips = {"north": pts[1], "south": pts[2], "west": pts[3], "east": pts[4]}
@@ -937,31 +884,21 @@ class ROICalibrationDialog(QDialog):
         hw = self.arm_width_spin.value() / 2 * px_per_mm
 
         if min(dists) < 10 or min(dists) <= hc * 1.05:
-            return False
+            self._manual_capture = True
+            self._manual_step = 0
+            self.manual_points_rel = []
+            self.status_label.setText(
+                "Manual draw: arm tip too close to center - " + self.MANUAL_STEPS[0])
+            return
 
         def _unit(vec):
             n = float(np.linalg.norm(vec))
             return vec / n if n > 1e-9 else np.array([1.0, 0.0])
 
-        def _angle_between(a, b):
-            return math.degrees(math.acos(float(np.clip(np.dot(a, b), -1.0, 1.0))))
-
-        dirs = {key: _unit(np.array(tip, dtype=float) - center)
-                for key, tip in tips.items()}
-        # The 4 clicks must point in clearly different directions; two arms
-        # folded onto each other would silently produce a sliver cross.
-        neighbours = [("north", "south"), ("south", "west"),
-                      ("west", "east"), ("east", "north")]
-        opposites = [("north", "south"), ("west", "east")]
-        if any(_angle_between(dirs[a], dirs[b]) < 30 for a, b in neighbours):
-            return False
-        if any(_angle_between(dirs[a], dirs[b]) < 120 for a, b in opposites):
-            return False
-
         axes = {}
         zones = []
         for key, tip in tips.items():
-            u = dirs[key]
+            u = _unit(np.array(tip, dtype=float) - center)
             v = np.array([-u[1], u[0]])
             axes[key] = u
             name, ztype, color = tip_defs[key]
@@ -986,11 +923,9 @@ class ROICalibrationDialog(QDialog):
         ]
         xs = [p[0] for p in poly_c]
         ys = [p[1] for p in poly_c]
-        # Centre first, like ROIManager.create_default_zones: get_zone_at()
-        # returns the first hit, so the centre must win in the overlap region.
-        zones.insert(0, Zone(name="center", zone_type="center",
-                             x1=min(xs), y1=min(ys), x2=max(xs), y2=max(ys),
-                             color="#fbbf24", polygon=poly_c))
+        zones.append(Zone(name="center", zone_type="center",
+                          x1=min(xs), y1=min(ys), x2=max(xs), y2=max(ys),
+                          color="#fbbf24", polygon=poly_c))
 
         mgr = ROIManager()
         mgr.zones = zones
@@ -1001,30 +936,15 @@ class ROICalibrationDialog(QDialog):
         mgr.scale_y = mm_per_px
 
         self.base_roi_manager = mgr
-        self._manual_cross_active = True
-        # The clicked center doubles as the dialog's center point, so the
-        # maze-parameter path and Auto Detect ROI (field.pt) keep working.
-        self.center_point_rel = (float(center[0]) / w, float(center[1]) / h)
-        self.center_point = (int(center[0]), int(center[1]))
-        return True
-
-    def _rebuild_manual_cross(self):
-        """Maze parameters changed while a manual cross is the base ROI."""
-        if not self._manual_cross_active:
-            return
-        if self._build_manual_cross():
-            self._update_preview()
-        else:
-            self.status_label.setText(
-                "Manual cross: current parameters make the arms too short - "
-                "keeping the previous ROI")
-
-    def _clear_manual_cross(self):
-        self._manual_cross_active = False
-        self._manual_frame_shape = None
         self._manual_capture = False
-        self._manual_step = 0
-        self.manual_points_rel = []
+        self.calibration_mode = "done"
+        self.step3_btn.setChecked(True)
+        self.per_video_params = {}
+        self.per_video_roi_managers = {}
+        self._load_video_params(self.current_index)
+        self._update_preview()
+        self.status_label.setText(
+            f"Manual cross drawn: {len(zones)} zones, {mm_per_px:.4f} mm/px")
 
     def _on_mouse_press(self, event):
         if self._manual_capture:
@@ -1157,12 +1077,8 @@ class ROICalibrationDialog(QDialog):
 
     def _on_maze_param_changed(self, _value=None):
         """A maze-parameter spinbox (center size / arm length / arm width /
-        known distance) changed: rebuild the source ROI from the new
-        dimensions - the manual cross from its clicked points, the parametric
-        cross from the center point. No effect on per-video seg-fit ROIs."""
-        if self._manual_cross_active:
-            self._rebuild_manual_cross()
-            return
+        known distance) changed: rebuild the manual source ROI from the new
+        dimensions. No effect on per-video seg-fit ROIs."""
         if self.center_point_rel:
             self._rebuild_base_roi()
             self._update_preview()
@@ -1218,7 +1134,9 @@ class ROICalibrationDialog(QDialog):
         self.pan_y = 0
         self.per_video_params = {}
         self.per_video_roi_managers = {}
-        self._clear_manual_cross()
+        self._manual_capture = False
+        self._manual_step = 0
+        self.manual_points_rel = []
         self.roi_scale_spin.setValue(1.0)
         self.roi_rotate_spin.setValue(0.0)
         self.roi_offset_x_spin.setValue(0.0)

@@ -27,6 +27,7 @@ from .worker import OFTAnalysisThread
 from .dialogs import OFTRoiDialog
 from .models import OFTVideoResult, OFTMetrics
 from .heatmap import generate_heatmap
+from .event_analysis import find_event_files, load_camts_csv, load_event_csv
 
 sys.path.insert(0, os.path.join(SCRIPT_DIR, "..", ".."))
 from widgets.plot_canvas import PlotCanvas
@@ -48,6 +49,9 @@ class OFTWidget(QWidget):
         self.all_results = {}
         self.current_result = None
         self._is_paused = False
+        # {video_path: [event_csv, camts_csv]}
+        self.event_files = {}
+        self._event_validation = {}
         self._setup_ui()
         self._load_default_model()
 
@@ -204,6 +208,7 @@ class OFTWidget(QWidget):
         heat_layout = QGridLayout(heat_group)
         self.chk_heatmap = QCheckBox("Generate Heatmap")
         self.chk_heatmap.setChecked(True)
+        self.chk_heatmap.toggled.connect(self._refresh_heatmap)
         heat_layout.addWidget(self.chk_heatmap, 0, 0, 1, 2)
         heat_layout.addWidget(QLabel("Colormap:"), 1, 0)
         self.heatmap_cmap_combo = QComboBox()
@@ -219,24 +224,31 @@ class OFTWidget(QWidget):
         heat_layout.addWidget(self.heatmap_sigma_spin, 2, 1)
         left_layout.addWidget(heat_group)
 
-        # Event Segmentation
+        # Event Segmentation (per-video Event/CamTS pairs)
         event_group = QGroupBox("Event Segmentation")
         event_layout = QVBoxLayout(event_group)
         self.chk_event = QCheckBox("Enable Event Segmentation")
+        self.chk_event.toggled.connect(self._on_event_toggle)
         event_layout.addWidget(self.chk_event)
+        self.event_video_combo = QComboBox()
+        self.event_video_combo.currentIndexChanged.connect(
+            lambda _index: self._update_event_status())
+        event_layout.addWidget(self.event_video_combo)
         ev_btn_row = QHBoxLayout()
-        self.btn_event_csv = QPushButton("Select Event CSV")
+        self.btn_event_auto = QPushButton("Auto-match")
+        self.btn_event_auto.clicked.connect(self._auto_match_events)
+        ev_btn_row.addWidget(self.btn_event_auto)
+        self.btn_event_csv = QPushButton("Event CSV")
         self.btn_event_csv.clicked.connect(self._select_event_csv)
         ev_btn_row.addWidget(self.btn_event_csv)
-        self.btn_camts_csv = QPushButton("Select CamTS CSV")
+        self.btn_camts_csv = QPushButton("CamTS CSV")
         self.btn_camts_csv.clicked.connect(self._select_camts_csv)
         ev_btn_row.addWidget(self.btn_camts_csv)
         event_layout.addLayout(ev_btn_row)
         self.event_status_label = QLabel("Event: not set | CamTS: not set")
+        self.event_status_label.setWordWrap(True)
         self.event_status_label.setStyleSheet("color: #64748b; font-size: 11px;")
         event_layout.addWidget(self.event_status_label)
-        self.event_csv_path = None
-        self.camts_csv_path = None
         left_layout.addWidget(event_group)
 
         # Control
@@ -363,6 +375,10 @@ class OFTWidget(QWidget):
         self.data_table = QTableWidget()
         self.tabs.addTab(self.data_table, "Data")
 
+        # Event segmentation detail (one row per external event window)
+        self.event_table = QTableWidget()
+        self.tabs.addTab(self.event_table, "Event")
+
         # Batch summary
         self.batch_table = QTableWidget()
         self.batch_table.cellClicked.connect(self._on_batch_row_clicked)
@@ -434,6 +450,8 @@ class OFTWidget(QWidget):
             self._update_video_nav()
             self.btn_calibrate.setEnabled(True)
             self._log(f"Added {len(paths)} videos")
+            if self.chk_event.isChecked():
+                self._auto_match_events()
             self._check_ready()
 
     def _add_folder(self):
@@ -449,11 +467,15 @@ class OFTWidget(QWidget):
             self._update_video_nav()
             self.btn_calibrate.setEnabled(True)
             self._log(f"Added {count} videos from folder")
+            if self.chk_event.isChecked():
+                self._auto_match_events()
             self._check_ready()
 
     def _clear_videos(self):
         self.video_paths.clear()
         self.video_rois.clear()
+        self.event_files.clear()
+        self._event_validation.clear()
         self.all_results.clear()
         self._update_video_nav()
         self.btn_calibrate.setEnabled(False)
@@ -468,6 +490,16 @@ class OFTWidget(QWidget):
         self.btn_next_vid.setEnabled(n > 1)
         if n > 0:
             self.current_video_name_label.setText(os.path.basename(self.video_paths[0]))
+        current = self.event_video_combo.currentData()
+        self.event_video_combo.blockSignals(True)
+        self.event_video_combo.clear()
+        for path in self.video_paths:
+            self.event_video_combo.addItem(os.path.basename(path), path)
+        index = self.event_video_combo.findData(current)
+        if index >= 0:
+            self.event_video_combo.setCurrentIndex(index)
+        self.event_video_combo.blockSignals(False)
+        self._update_event_status()
 
     def _prev_video(self):
         if len(self.video_paths) > 1:
@@ -495,33 +527,141 @@ class OFTWidget(QWidget):
         if not self.video_rois:
             QMessageBox.warning(self, "Warning", "No ROI calibrated yet")
             return
-        # Prev/Next rotate self.video_paths in place, so the dict's first entry
-        # is not necessarily the video on screen - prefer the current one.
-        current = self.current_result.video_path if self.current_result else None
-        source_path = current if current in self.video_rois else next(iter(self.video_rois))
-        source = self.video_rois[source_path]
+        first_roi = next(iter(self.video_rois.values()))
         for p in self.video_paths:
-            self.video_rois[p] = dict(source)
+            self.video_rois[p] = dict(first_roi)
         self.roi_status_label.setText(f"Status: Applied to all {len(self.video_paths)} videos")
-        self._log(f"ROI of {os.path.basename(source_path)} applied to all "
-                  f"{len(self.video_paths)} videos")
+        self._log(f"ROI applied to all {len(self.video_paths)} videos")
+
+    def _on_event_toggle(self, checked):
+        if checked and self.video_paths:
+            self._auto_match_events()
+        self._update_event_status()
+
+    def _current_event_video(self):
+        return self.event_video_combo.currentData()
+
+    def _event_pair(self, video_path):
+        pair = self.event_files.get(video_path)
+        if pair is None:
+            pair = [None, None]
+            self.event_files[video_path] = pair
+        return pair
 
     def _select_event_csv(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select Event CSV", "", "CSV Files (*.csv)")
-        if path:
-            self.event_csv_path = path
+        video_path = self._current_event_video()
+        if not video_path:
+            QMessageBox.warning(self, "Warning", "Add a video first")
+            return
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Select Event CSV", "", "CSV Files (*.csv)")
+        if picked:
+            self._event_pair(video_path)[0] = picked
+            self._event_validation.clear()
             self._update_event_status()
+            self._log(f"Event file for {os.path.basename(video_path)}: "
+                      f"{os.path.basename(picked)}")
 
     def _select_camts_csv(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select Camera Timestamp CSV", "", "CSV Files (*.csv)")
-        if path:
-            self.camts_csv_path = path
+        video_path = self._current_event_video()
+        if not video_path:
+            QMessageBox.warning(self, "Warning", "Add a video first")
+            return
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Select Camera Timestamp CSV", "", "CSV Files (*.csv)")
+        if picked:
+            self._event_pair(video_path)[1] = picked
+            self._event_validation.clear()
             self._update_event_status()
+            self._log(f"CamTS file for {os.path.basename(video_path)}: "
+                      f"{os.path.basename(picked)}")
+
+    def _auto_match_events(self):
+        matched = 0
+        for video_path in self.video_paths:
+            pair = self._event_pair(video_path)
+            # A previously selected file that is gone or unparseable must not
+            # block re-matching.
+            if pair[0] and not self._side_ok(pair[0], load_event_csv):
+                pair[0] = None
+            if pair[1] and not self._side_ok(pair[1], load_camts_csv):
+                pair[1] = None
+            notes = []
+            event_csv, camts_csv = find_event_files(video_path, notes=notes)
+            if event_csv and not pair[0]:
+                pair[0] = event_csv
+            if camts_csv and not pair[1]:
+                pair[1] = camts_csv
+            if pair[0] or pair[1]:
+                matched += 1
+            self._log("Auto-match {}: {}".format(
+                os.path.basename(video_path), "; ".join(notes)))
+        self._event_validation.clear()
+        self._update_event_status()
+        if matched:
+            self._log(f"Event auto-match: {matched} video(s) got files")
+
+    @staticmethod
+    def _side_ok(path, loader):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            loaded = loader(path)
+        except Exception:
+            return False
+        return bool(loaded.events) if hasattr(loaded, "events") else bool(loaded.frame_times)
+
+    def _validate_event_pair(self, event_path, camts_path):
+        """Parse the files so 'matched' means they will actually be used.
+
+        Event CSV is required; CamTS is optional when event times are relative
+        to the video (the frame clock is then used).
+        """
+        if not event_path:
+            return False, "missing Event csv"
+        key = (event_path, camts_path)
+        cached = self._event_validation.get(key)
+        if cached is not None:
+            return cached
+        try:
+            event_file = load_event_csv(event_path)
+        except Exception as exc:
+            result = (False, "Event: {}".format(exc))
+            self._event_validation[key] = result
+            return result
+        types = sorted({event.type_label for event in event_file.events})
+        shown = ", ".join(types[:3]) + ("..." if len(types) > 3 else "")
+        if camts_path:
+            try:
+                clock = load_camts_csv(camts_path)
+            except Exception as exc:
+                result = (False, "CamTS: {}".format(exc))
+                self._event_validation[key] = result
+                return result
+            message = "events: {} rows ({}) | CamTS: {} frames, {}-based".format(
+                len(event_file.events), shown or "untyped",
+                len(clock.frame_times), clock.frame_basis)
+        else:
+            message = ("events: {} rows ({}) | CamTS: not found — using "
+                       "frame time".format(
+                           len(event_file.events), shown or "untyped"))
+        result = (True, message)
+        self._event_validation[key] = result
+        return result
 
     def _update_event_status(self):
-        ev = os.path.basename(self.event_csv_path) if self.event_csv_path else "not set"
-        cam = os.path.basename(self.camts_csv_path) if self.camts_csv_path else "not set"
-        self.event_status_label.setText(f"Event: {ev} | CamTS: {cam}")
+        video_path = self._current_event_video()
+        if not video_path:
+            self.event_status_label.setText("Event: no video selected")
+            self.event_status_label.setStyleSheet(
+                "color: #64748b; font-size: 11px;")
+            return
+        pair = self._event_pair(video_path)
+        ok, message = self._validate_event_pair(pair[0], pair[1])
+        self.event_status_label.setText(("✓ " if ok else "✗ ") + message)
+        self.event_status_label.setStyleSheet(
+            "color: #059669; font-size: 11px;" if ok
+            else "color: #dc2626; font-size: 11px;")
 
     def _check_ready(self):
         ready = (self.model_path and len(self.video_paths) > 0 and len(self.video_rois) > 0)
@@ -538,6 +678,37 @@ class OFTWidget(QWidget):
             time_range = (s, e)
 
         interval_sec = self.interval_spin.value() if self.chk_interval.isChecked() else 0.0
+
+        # Event segmentation needs one Event + CamTS pair per video. If the
+        # checkbox is on but some pairs are missing, say which videos and let
+        # the user decide instead of silently ignoring the setting.
+        enable_events = self.chk_event.isChecked()
+        event_files = {}
+        if enable_events:
+            missing = []
+            for video_path in self.video_paths:
+                pair = self._event_pair(video_path)
+                if pair[0]:
+                    event_files[video_path] = (pair[0], pair[1])
+                    if not pair[1]:
+                        self._log("Event: {} has no CamTS — using frame clock"
+                                  .format(os.path.basename(video_path)))
+                else:
+                    missing.append(os.path.basename(video_path))
+            if missing:
+                shown = "\n".join(missing[:8])
+                if len(missing) > 8:
+                    shown += "\n..."
+                reply = QMessageBox.question(
+                    self, "Event files missing",
+                    "No Event CSV for:\n{}\n\n"
+                    "Continue without event segmentation for these videos?"
+                    .format(shown),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+                if reply != QMessageBox.Yes:
+                    return
+            if not event_files:
+                self._log("Event segmentation: no Event CSV for any video")
 
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
@@ -558,6 +729,8 @@ class OFTWidget(QWidget):
             time_range=time_range,
             interval_sec=interval_sec,
             preview_interval=30,
+            enable_events=enable_events,
+            event_files=event_files,
         )
         self.analysis_thread.progress.connect(self._on_progress)
         self.analysis_thread.preview_frame.connect(self._on_preview)
@@ -614,6 +787,10 @@ class OFTWidget(QWidget):
         self.all_results[video_path] = result
         self._update_batch_table()
         self._update_realtime_stats(result)
+        if result.event_info is not None:
+            self._log(f"Event: {result.event_info.description}")
+        for warning in result.event_warnings or []:
+            self._log(f"Event: {warning}")
 
     def _update_realtime_stats(self, result: OFTVideoResult):
         m = result.metrics
@@ -631,7 +808,7 @@ class OFTWidget(QWidget):
         self.btn_export_traj_img.setEnabled(True)
         self.current_video_label.setText("All completed")
         self._log(f"All done! {len(self.all_results)} videos processed")
-        self.tabs.setCurrentIndex(4)
+        self.tabs.setCurrentIndex(5)
         if self.all_results:
             first = list(self.all_results.values())[0]
             self.current_result = first
@@ -658,6 +835,7 @@ class OFTWidget(QWidget):
         self._draw_heatmap(result)
         self._draw_speed(result)
         self._update_data_table(result)
+        self._update_event_table(result)
         self._update_realtime_stats(result)
 
     def _draw_trajectory(self, result: OFTVideoResult, canvas=None):
@@ -674,7 +852,7 @@ class OFTWidget(QWidget):
                        edgecolors='white', linewidth=1.5, label='Start')
             ax.scatter([xs[-1]], [ys[-1]], color='blue', s=80, marker='s', zorder=5,
                        edgecolors='white', linewidth=1.5, label='End')
-            roi_data = self.video_rois.get(result.video_path)
+            roi_data = self._result_roi(result)
             if roi_data and roi_data.get('square_area'):
                 x, y, side = roi_data['square_area']
                 from matplotlib.patches import Rectangle
@@ -692,28 +870,82 @@ class OFTWidget(QWidget):
         ax.axis('off')
         canvas.draw()
 
+    def _result_roi(self, result: OFTVideoResult):
+        """ROI used for this result (snapshot), falling back to live state."""
+        roi = getattr(result, "roi_data", None) or {}
+        return roi if roi else self.video_rois.get(result.video_path, {})
+
+    @staticmethod
+    def _heatmap_space(roi_data):
+        """Return (arena_size, origin) for heatmap positions.
+
+        Perspective results (arena_corners present) store fd.position already
+        transformed into 0..arena_size_px, so no translation is needed.
+        Hand-drawn square ROIs keep full-frame pixels, so the arena origin
+        must be subtracted and the arena size is the ROI side.
+        """
+        if not roi_data:
+            return 650.0, (0.0, 0.0)
+        corners = roi_data.get('arena_corners')
+        if corners is not None and len(corners) > 0:
+            return float(roi_data.get('arena_size_px', 650)), (0.0, 0.0)
+        square = roi_data.get('square_area')
+        if square:
+            x, y, side = square[0], square[1], square[2]
+            if side and side > 0:
+                return float(side), (float(x), float(y))
+        return float(roi_data.get('arena_size_px', 650)), (0.0, 0.0)
+
     def _draw_heatmap(self, result: OFTVideoResult, canvas=None):
         if canvas is None:
             canvas = self.tab_heatmap
         canvas.figure.clear()
-        roi_data = self.video_rois.get(result.video_path, {})
-        arena_px = roi_data.get('arena_size_px', 650)
-        corrected_positions = [fd.position for fd in result.frame_data if fd.position]
-        if corrected_positions and self.chk_heatmap.isChecked():
+        roi_data = self._result_roi(result)
+        arena, origin = self._heatmap_space(roi_data)
+        positions = [fd.position for fd in result.frame_data if fd.position]
+        if positions and self.chk_heatmap.isChecked():
             import matplotlib.pyplot as plt
+            from matplotlib.patches import Rectangle
             cmap = self.heatmap_cmap_combo.currentText()
             sigma = self.heatmap_sigma_spin.value()
-            fig = generate_heatmap(corrected_positions, arena_px, colormap=cmap, sigma=sigma)
+            fig = generate_heatmap(positions, arena, colormap=cmap, sigma=sigma,
+                                   origin=origin)
+            stats = getattr(fig, 'heatmap_stats', {})
+            if stats.get('outside'):
+                self._log(
+                    "Heatmap {}: {}/{} points outside arena (arena={:g}, "
+                    "origin=({:g},{:g}))".format(
+                        result.video_name, stats['outside'], stats['positions'],
+                        arena, origin[0], origin[1]))
             src_ax = fig.axes[0]
-            ax = canvas.figure.add_subplot(111)
+            figure = canvas.figure
+            # PlotCanvas uses constrained_layout, which recomputes axes
+            # positions on every draw and ignores subplots_adjust. Turn it off
+            # for this figure so the heatmap can fill the canvas.
+            if hasattr(figure, "set_layout_engine"):
+                figure.set_layout_engine("none")
+            elif (getattr(figure, "get_constrained_layout", None)
+                    and figure.get_constrained_layout()):
+                figure.set_constrained_layout(False)
+            ax = figure.add_subplot(111)
+            ax.set_position([0, 0, 1, 1])  # full-bleed; no subplots_adjust
             ax.set_facecolor('white')
             for img in src_ax.images:
                 ax.imshow(img.get_array(), cmap=img.cmap,
                           extent=img.get_extent(), origin='lower')
             plt.close(fig)
-            ax.invert_yaxis()
-            ax.set_title('Spatial Density Heatmap', fontsize=11)
+            # Reference lines: arena border and the central 50% zone, drawn in
+            # the same local space as the histogram.
+            ax.add_patch(Rectangle((0, 0), arena, arena, fill=False,
+                                   edgecolor='black', linewidth=2))
+            quarter = arena / 4.0
+            ax.add_patch(Rectangle((quarter, quarter), arena / 2.0, arena / 2.0,
+                                   fill=False, edgecolor='red', linewidth=1.5,
+                                   linestyle='--'))
+            ax.set_xlim(0, arena)
+            ax.set_ylim(arena, 0)
             ax.set_aspect('equal')
+            ax.set_title('Spatial Density Heatmap', fontsize=11)
         else:
             ax = canvas.figure.add_subplot(111)
             ax.text(0.5, 0.5, 'No data', ha='center', va='center')
@@ -768,6 +1000,26 @@ class OFTWidget(QWidget):
             for j, v in enumerate(vals):
                 self.data_table.setItem(i, j, QTableWidgetItem(v))
         self.data_table.resizeColumnsToContents()
+
+    def _update_event_table(self, result: OFTVideoResult):
+        self.event_table.setRowCount(0)
+        self.event_table.setColumnCount(0)
+        if not result.event_rows:
+            self.event_table.setColumnCount(1)
+            self.event_table.setHorizontalHeaderLabels(["Event"])
+            self.event_table.setRowCount(1)
+            self.event_table.setItem(0, 0, QTableWidgetItem(
+                "No event rows — enable Event Segmentation and select valid files"))
+            return
+        headers = list(result.event_rows[0].keys())
+        self.event_table.setColumnCount(len(headers))
+        self.event_table.setHorizontalHeaderLabels(headers)
+        self.event_table.setRowCount(len(result.event_rows))
+        for i, row in enumerate(result.event_rows):
+            for j, key in enumerate(headers):
+                self.event_table.setItem(
+                    i, j, QTableWidgetItem(str(row.get(key, ""))))
+        self.event_table.resizeColumnsToContents()
 
     def _update_batch_table(self):
         if not self.all_results:
@@ -824,8 +1076,32 @@ class OFTWidget(QWidget):
                         idf.to_excel(writer, sheet_name=f"{sheet}_int", index=False)
                     if self.chk_speed_excel.isChecked() and result.speeds:
                         self._write_speed_sheet(writer, result, sheet)
+                all_event_rows = [row for result in self.all_results.values()
+                                  for row in result.event_rows]
+                all_event_types = [row for result in self.all_results.values()
+                                   for row in result.event_type_rows]
+                if all_event_rows:
+                    pd.DataFrame(all_event_rows).to_excel(
+                        writer, sheet_name='Event分段明细', index=False)
+                    pd.DataFrame(all_event_types).to_excel(
+                        writer, sheet_name='Event类型汇总', index=False)
                 stats_df = pd.DataFrame(summaries).describe()
                 stats_df.to_excel(writer, sheet_name='Statistics')
+
+            # Per-video event workbooks, beside the main export.
+            if all_event_rows:
+                out_dir = os.path.dirname(path) or "."
+                for result in self.all_results.values():
+                    if not result.event_rows:
+                        continue
+                    stem = os.path.splitext(result.video_name)[0]
+                    target = os.path.join(
+                        out_dir, f"{stem}_Event_Segment_Analysis.xlsx")
+                    with pd.ExcelWriter(target, engine='openpyxl') as writer:
+                        pd.DataFrame(result.event_rows).to_excel(
+                            writer, sheet_name='Event分段明细', index=False)
+                        pd.DataFrame(result.event_type_rows).to_excel(
+                            writer, sheet_name='Event类型汇总', index=False)
             self._log(f"Excel exported: {path}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Export failed: {e}")
@@ -917,7 +1193,7 @@ class OFTWidget(QWidget):
         ax.plot(xs, ys, color='#e53e3e', linewidth=1.0)
         ax.scatter([xs[0]], [ys[0]], color='green', s=100, zorder=5, label='Start')
         ax.scatter([xs[-1]], [ys[-1]], color='blue', s=100, marker='s', zorder=5, label='End')
-        roi_data = self.video_rois.get(result.video_path)
+        roi_data = self._result_roi(result)
         if roi_data and roi_data.get('square_area'):
             from matplotlib.patches import Rectangle
             x, y, side = roi_data['square_area']

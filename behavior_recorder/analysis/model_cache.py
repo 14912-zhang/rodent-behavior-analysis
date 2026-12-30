@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Dict
 
 _CACHE: Dict[str, object] = {}  # {model_path: YOLO}
+_WARMED = set()                 # ids of models already warmed up once
 
 
 def get_model(model_path: str):
@@ -26,6 +27,34 @@ def get_model(model_path: str):
     return _CACHE[model_path]
 
 
+def warmup_model(model, frame_size=(480, 640), conf: float = 0.25) -> None:
+    """Run one throwaway inference so the first *recorded* frame is fast.
+
+    The first YOLO call after loading weights initializes the inference backend
+    (CUDA kernels / graph capture) and can take seconds. Live analysis runs
+    detection inside the capture loop, so paying that cost after recording
+    starts stalls the loop and silently drops the opening frames of a session.
+    Doing it once here — while the Record tab still shows "Loading model…" —
+    moves the cost before the recording and lets the first preview appear
+    immediately.
+
+    Best-effort: any failure (no GPU, unsupported task, empty frame) is
+    swallowed; the real analysis call will surface problems later. Each model
+    instance is warmed once per process, so repeat recordings pay nothing.
+    """
+    if id(model) in _WARMED:
+        return
+    _WARMED.add(id(model))
+    try:
+        import numpy as np
+        h, w = (int(frame_size[0]) or 480), (int(frame_size[1]) or 640)
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        model(frame, conf=float(conf), verbose=False)
+    except Exception:
+        pass
+
+
 def clear_model_cache() -> None:
     """Drop all cached models (called on app shutdown)."""
     _CACHE.clear()
+    _WARMED.clear()

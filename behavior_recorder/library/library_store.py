@@ -18,6 +18,7 @@ import cv2
 from .session import (
     STATUS_MISSING,
     STATUS_OK,
+    STATUS_PARTIAL,
     RecordingSession,
     default_library_path,
     video_extensions,
@@ -113,7 +114,11 @@ class LibraryStore:
     def refresh_status(self, record_id: str) -> RecordingSession:
         """Re-check whether the record's file exists; update ``status``."""
         r = self.by_id(record_id)
-        r.status = STATUS_OK if r.exists else STATUS_MISSING
+        if r.exists:
+            if r.status != STATUS_PARTIAL:
+                r.status = STATUS_OK
+        else:
+            r.status = STATUS_MISSING
         self.save()
         return r
 

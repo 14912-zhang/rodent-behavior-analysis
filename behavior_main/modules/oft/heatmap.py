@@ -12,20 +12,36 @@ from matplotlib.figure import Figure
 from typing import List, Tuple
 
 
-def generate_heatmap(positions: List[Tuple[float, float]], arena_size: int,
+def generate_heatmap(positions: List[Tuple[float, float]], arena_size: float,
                      colormap: str = "viridis", sigma: float = 5.0,
-                     grid_resolution: int = 100) -> Figure:
-    """Generate spatial density heatmap for open field test."""
+                     grid_resolution: int = 100,
+                     origin: Tuple[float, float] = (0.0, 0.0)) -> Figure:
+    """Generate a spatial density heatmap in arena-local coordinates.
+
+    ``positions`` may be given in any coordinate space; ``origin`` is the
+    frame-space point that maps to arena-local ``(0, 0)`` (the ROI's top-left
+    for a hand-drawn square, ``(0, 0)`` when positions are already local after
+    a perspective transform).  Points outside ``[0, arena_size]`` are excluded
+    by ``np.histogram2d`` (it never clamps), so ``fig.heatmap_stats`` reports
+    how many were dropped — callers should log that instead of showing a
+    silently cropped map.
+    """
     if not positions:
         fig, ax = plt.subplots(figsize=(6, 6))
         ax.set_facecolor('white')
         ax.text(0.5, 0.5, 'No data', ha='center', va='center')
+        fig.heatmap_stats = {'positions': 0, 'inside': 0, 'outside': 0,
+                             'arena_size': float(arena_size),
+                             'origin': tuple(origin)}
         return fig
 
-    xs = [p[0] for p in positions]
-    ys = [p[1] for p in positions]
+    xs = [p[0] - origin[0] for p in positions]
+    ys = [p[1] - origin[1] for p in positions]
+    inside = sum(1 for x, y in zip(xs, ys)
+                 if 0 <= x <= arena_size and 0 <= y <= arena_size)
+    outside = len(xs) - inside
 
-    bins = max(20, min(grid_resolution, arena_size // 4))
+    bins = max(20, min(grid_resolution, int(arena_size) // 4))
     hist, xedges, yedges = np.histogram2d(xs, ys, bins=bins,
                                            range=[[0, arena_size], [0, arena_size]])
     smoothed = gaussian_filter(hist, sigma=sigma / (arena_size / bins))
@@ -49,4 +65,8 @@ def generate_heatmap(positions: List[Tuple[float, float]], arena_size: int,
     ax.set_title('Spatial Density Heatmap')
     ax.set_aspect('equal')
     fig.tight_layout()
+    fig.heatmap_stats = {'positions': len(xs), 'inside': inside,
+                         'outside': outside,
+                         'arena_size': float(arena_size),
+                         'origin': tuple(origin)}
     return fig

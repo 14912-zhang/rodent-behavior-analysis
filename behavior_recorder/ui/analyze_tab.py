@@ -405,7 +405,6 @@ class AnalyzeTab(QWidget):
         path = self._roi_path_for(self._video_paths[0])
         try:
             data = {"paradigm": self._spec.id,
-                    "videos": [os.path.basename(p) for p in self._video_paths],
                     "roi": self._spec.roi_payload_to_dict(self._roi_payload)}
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -423,14 +422,6 @@ class AnalyzeTab(QWidget):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if data.get("paradigm") != self._spec.id:
-                return False
-            saved_videos = data.get("videos")
-            if saved_videos and saved_videos != [os.path.basename(p)
-                                                 for p in self._video_paths]:
-                # EPM stores its ROI keyed by list index, so a saved file from a
-                # different/reordered batch would be applied to the wrong videos.
-                self._log("Saved ROI was calibrated for a different video list - "
-                          "calibrate the ROI for this batch.")
                 return False
             self._roi_payload = self._spec.roi_payload_from_dict(data["roi"])
             self._roi_status.setText("Loaded from saved file")

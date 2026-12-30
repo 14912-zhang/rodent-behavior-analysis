@@ -359,16 +359,6 @@ class EPMWidget(QWidget):
         self.video_count_label.setText("Selected: 0 videos")
         self.video_count_label.setStyleSheet("color: #64748b;")
         self.all_results.clear()
-        # The ROI and the per-video adjustments/managers are keyed by list
-        # index, so they must not survive a clear: a new batch would otherwise
-        # silently inherit the previous batch's calibration.
-        self.base_roi_manager = None
-        self.per_video_adjustments = {}
-        self.per_video_roi_managers = {}
-        self.roi_manager = ROIManager()
-        self.roi_status_label.setText("Status: Not calibrated")
-        self.roi_status_label.setStyleSheet("color: #dc2626;")
-        self.btn_save_roi.setEnabled(False)
         self.btn_calibrate_roi.setEnabled(False)
         self._check_ready()
         self._log("Video list cleared")

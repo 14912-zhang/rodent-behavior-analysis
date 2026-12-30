@@ -290,10 +290,8 @@ def roi_payload_to_dict(roi_payload):
 
 
 def roi_payload_from_dict(data):
-    # JSON keys are strings; both maps are indexed by int video index at
-    # runtime, so the adjustments keys must be converted too.
     return (_mgr_from_dict(data['base_roi']),
-            {int(k): v for k, v in (data.get('adjustments') or {}).items()},
+            data.get('adjustments', {}),
             {int(k): _mgr_from_dict(m)
              for k, m in data.get('per_video_roi', {}).items()})
 

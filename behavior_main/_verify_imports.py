@@ -137,3 +137,24 @@ try:
 except Exception:
     traceback.print_exc()
     sys.exit(1)
+
+try:
+    from modules.rodentflow.paths import find_install, model_status
+    print('rodentflow paths OK')
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)
+
+try:
+    from modules.rodentflow.results import load as load_rodentflow_results
+    print('rodentflow results OK')
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)
+
+try:
+    from modules.rodentflow.rodentflow_widget import RodentFlowWidget
+    print('rodentflow widget OK')
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)

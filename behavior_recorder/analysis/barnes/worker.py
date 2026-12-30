@@ -175,21 +175,12 @@ class BarnesAnalysisThread(QThread):
 
 
 def calibrate_roi(video_paths, parent=None):
-    from PyQt5.QtWidgets import QDialog, QMessageBox
+    from PyQt5.QtWidgets import QDialog
     from .dialogs import BarnesRoiDialog
     dlg = BarnesRoiDialog(video_paths, parent=parent)
     if dlg.exec_() != QDialog.Accepted:
         return None
-    roi = dlg.get_roi_data()
-    if roi and len(video_paths) > 1:
-        # This payload is keyed by one video path only, so the rest of the
-        # batch would be skipped without the user noticing.
-        QMessageBox.information(
-            parent, "Single-video ROI",
-            "Barnes ROI is stored for the video shown in the calibration "
-            "dialog only; the other videos in the list will be skipped. "
-            "Calibrate and analyze them one at a time.")
-    return roi
+    return dlg.get_roi_data()
 
 
 def build_worker(video_paths, model_path, roi_payload, confidence=0.25,

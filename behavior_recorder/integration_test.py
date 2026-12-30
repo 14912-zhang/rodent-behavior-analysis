@@ -136,13 +136,14 @@ def main() -> int:
     rt._start_recording()
     print("recording started (live, auto-stop 3s)", flush=True)
     ok = wait_until(lambda: rt._thread is not None
-                    and rt._thread.frames_written >= 90)
-    assert ok, "recording did not reach 90 frames"
+                    and rt._thread.frames_written >= 10, timeout=15)
+    assert ok, "recording did not start writing frames"
     assert rt._stop_timer is not None and rt._stop_timer.isActive(), \
         "auto-stop timer not active"
-    print("90 frames reached; auto-stop timer active", flush=True)
+    print("writing frames in real time; auto-stop timer active", flush=True)
     # Live metrics should already be flowing while recording.
-    assert rt._metrics_label.text() not in ("", "—"), "no live metrics shown"
+    ok = wait_until(lambda: rt._metrics_label.text() not in ("", "—"), timeout=10)
+    assert ok, "no live metrics shown"
     print("live metrics flowing:", rt._metrics_label.text().splitlines()[0])
     # Do NOT stop manually: the 3 s timer must stop the recording itself.
     ok = wait_until(lambda: rt._thread is None, timeout=30)
@@ -152,6 +153,16 @@ def main() -> int:
     print("recording auto-stopped by timer", flush=True)
     print("recorded ->", os.path.basename(rt._output_path),
           "exists:", os.path.isfile(rt._output_path))
+    # Wall-clock pacing regression: a 3 s recording must produce a ~3 s video
+    # (previously real-camera or synthetic pacing mismatches compressed time).
+    from camera.video_writer import probe_video
+    vid_info = probe_video(rt._output_path)
+    assert vid_info["opened"] and vid_info["frame_count"] > 0, vid_info
+    print(f"video container: {vid_info['duration_sec']:.3f}s, "
+          f"{vid_info['frame_count']} frames @ {vid_info['fps']:.2f} fps, "
+          f"fourcc={vid_info['fourcc']}")
+    assert 2.5 <= vid_info["duration_sec"] <= 4.0, \
+        f"video duration {vid_info['duration_sec']:.3f}s does not match 3s auto-stop"
 
     # Per-frame timestamp sidecar (camera/session_log.py), written by the
     # live thread for the real UI path.

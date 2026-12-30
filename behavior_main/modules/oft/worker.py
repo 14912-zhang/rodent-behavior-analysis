@@ -11,6 +11,10 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from .roi_manager import OFTRoiManager
 from .analyzer import OFTAnalyzer
 from .models import OFTVideoResult, OFTMetrics
+from .event_analysis import (
+    build_event_rows, build_type_summary, load_camts_csv, load_event_csv,
+    resolve_events,
+)
 
 try:
     from ultralytics import YOLO
@@ -33,6 +37,8 @@ class OFTAnalysisThread(QThread):
                  time_range: Optional[Tuple[float, float]] = None,
                  interval_sec: float = 0.0,
                  preview_interval: int = 30,
+                 enable_events: bool = False,
+                 event_files: Optional[dict] = None,
                  parent=None):
         super().__init__(parent)
         self.video_paths = video_paths
@@ -43,6 +49,9 @@ class OFTAnalysisThread(QThread):
         self.time_range = time_range
         self.interval_sec = interval_sec
         self.preview_interval = preview_interval
+        self.enable_events = bool(enable_events)
+        # {video_path: (event_csv, camts_csv)}
+        self.event_files = dict(event_files or {})
         self._is_running = True
         self._is_paused = False
         self.results: dict = {}
@@ -104,6 +113,44 @@ class OFTAnalysisThread(QThread):
                 frame_id = start_frame
                 preview_counter = 0
 
+                # Event segmentation: load this video's Event/CamTS pair and
+                # resolve its clock once, before the frame loop.
+                event_clock = None
+                events = []
+                event_info = None
+                event_warnings = []
+                if self.enable_events:
+                    pair = self.event_files.get(video_path) or (None, None)
+                    event_csv = pair[0] if len(pair) > 0 else None
+                    camts_csv = pair[1] if len(pair) > 1 else None
+                    if not event_csv:
+                        self.log.emit(f"  Event segmentation skipped for {video_name}: "
+                                      "missing Event CSV")
+                    else:
+                        try:
+                            event_file = load_event_csv(event_csv)
+                            if camts_csv:
+                                event_clock = load_camts_csv(camts_csv,
+                                                             video_fps=fps)
+                            else:
+                                # No camera clock: relative-second events can
+                                # still align on frame_index/fps.
+                                self.log.emit(f"  CamTS not found for {video_name}; "
+                                              "using the frame clock")
+                            events, event_info = resolve_events(
+                                event_file.events, event_clock,
+                                duration=total_frames / fps if fps > 0 else 0.0,
+                                video_fps=fps)
+                            event_warnings = (list(event_file.warnings) +
+                                              list(event_clock.warnings))
+                            for warning in event_warnings:
+                                self.log.emit(f"  Event: {warning}")
+                            self.log.emit(f"  Event clock: {event_info.description}")
+                        except Exception as exc:
+                            self.log.emit(f"  Event analysis error for {video_name}: {exc}")
+                            event_clock = None
+                            events = []
+
                 while self._is_running and frame_id < end_frame:
                     while self._is_paused and self._is_running:
                         self.msleep(50)
@@ -125,7 +172,13 @@ class OFTAnalysisThread(QThread):
                         x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
                         cx = (x1 + x2) / 2
                         cy = (y1 + y2) / 2
-                        analyzer.process_detection(frame_id, cx, cy)
+                        camera_time = (event_clock.frame_abs.get(frame_id)
+                                       if event_clock else None)
+                        relative_time = (event_clock.frame_times.get(frame_id)
+                                         if event_clock else None)
+                        analyzer.process_detection(
+                            frame_id, cx, cy,
+                            camera_time=camera_time, relative_time=relative_time)
 
                     if self.preview_interval > 0 and preview_counter % self.preview_interval == 0:
                         display = roi.draw_on_frame(frame)
@@ -154,6 +207,18 @@ class OFTAnalysisThread(QThread):
                     end_s = self.time_range[1] if self.time_range else None
                     interval_rows = analyzer.build_interval_rows(self.interval_sec, start_s, end_s)
 
+                event_rows = []
+                event_type_rows = []
+                if self.enable_events and events and event_clock is not None:
+                    event_rows, agg_warnings = build_event_rows(
+                        video_name, analyzer.frame_data, events, event_info)
+                    event_type_rows = build_type_summary(event_rows)
+                    event_warnings.extend(agg_warnings)
+                    for warning in agg_warnings:
+                        self.log.emit(f"  Event: {warning}")
+                    self.log.emit(f"  Events: {len(event_rows)} row(s), "
+                                  f"{len(event_type_rows)} type(s) for {video_name}")
+
                 result = OFTVideoResult(
                     video_path=video_path,
                     video_name=video_name,
@@ -163,6 +228,11 @@ class OFTAnalysisThread(QThread):
                     speeds=analyzer.speeds,
                     positions=analyzer.positions,
                     status="completed",
+                    event_rows=event_rows,
+                    event_type_rows=event_type_rows,
+                    event_info=event_info,
+                    event_warnings=event_warnings,
+                    roi_data=dict(roi_data),
                 )
                 self.results[video_path] = result
                 self.video_finished.emit(result, video_path)
@@ -192,11 +262,6 @@ class OFTAnalysisThread(QThread):
             if result:
                 cap.release()
                 x, y, w, h = result['bbox']
-                # The arena size is unknown here; 40 cm is the usual OFT field,
-                # so distances/speeds are only valid for a 40 cm arena. Say so
-                # instead of letting the numbers look authoritative.
-                self.log.emit("  Auto-detected arena: assuming a 40.0 cm field "
-                              "(calibrate the ROI to set the real arena size)")
                 return {
                     'square_area': (x, y, w),
                     'arena_corners': None,

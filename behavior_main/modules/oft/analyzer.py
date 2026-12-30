@@ -20,6 +20,10 @@ class OFTAnalyzer:
     def __init__(self, roi: OFTRoiManager, fps: float = 30.0):
         self.roi = roi
         self.fps = fps
+        # One processed sample stands for FRAME_SKIP video frames. Center and
+        # resting time must use this interval (the legacy code credited 3/fps
+        # against a 5-frame stride, capping those percentages near 60%).
+        self.step_dt_sec = (self.FRAME_SKIP / fps) if fps > 0 else 0.0
         self.frame_data: List[OFTFrameData] = []
         self.positions: List[Tuple[float, float]] = []
         self.speeds: List[float] = []
@@ -44,7 +48,9 @@ class OFTAnalyzer:
         self.kf.processNoiseCov = np.eye(4, dtype=np.float32) * 0.03
         self.kf.measurementNoiseCov = np.eye(2, dtype=np.float32) * 1.0
 
-    def process_detection(self, frame_index: int, raw_x: float, raw_y: float) -> Optional[OFTFrameData]:
+    def process_detection(self, frame_index: int, raw_x: float, raw_y: float,
+                          camera_time: Optional[float] = None,
+                          relative_time: Optional[float] = None) -> Optional[OFTFrameData]:
         if self.kf is None:
             return None
 
@@ -76,8 +82,8 @@ class OFTAnalyzer:
         self._position_history.append(corrected_position)
 
         is_resting = False
-        if len(self._position_history) >= 4:
-            ref_pos = self._position_history[-4]
+        if len(self._position_history) >= self.RESTING_WINDOW:
+            ref_pos = self._position_history[-self.RESTING_WINDOW]
             dx = corrected_position[0] - ref_pos[0]
             dy = corrected_position[1] - ref_pos[1]
             move_dist_cm = np.sqrt(dx * dx + dy * dy) * self.roi.scale_cm_per_pixel
@@ -103,7 +109,7 @@ class OFTAnalyzer:
 
             if in_center:
                 step_center_dist = step_dist
-                step_center_time = 3.0 / self.fps if self.fps > 0 else 0.0
+                step_center_time = self.step_dt_sec
 
         self._last_position = current_position
 
@@ -123,6 +129,9 @@ class OFTAnalyzer:
             step_dist_cm=step_dist,
             step_center_dist_cm=step_center_dist,
             step_center_time_sec=step_center_time,
+            timestamp=camera_time if camera_time is not None else time_sec,
+            relative_time=(
+                relative_time if relative_time is not None else time_sec),
         )
         self.frame_data.append(fd)
         self.positions.append(raw_position)
@@ -140,7 +149,7 @@ class OFTAnalyzer:
             m.center_distance_cm += fd.step_center_dist_cm
             m.center_time_sec += fd.step_center_time_sec
             if fd.is_resting:
-                m.resting_time_sec += 3.0 / self.fps
+                m.resting_time_sec += self.step_dt_sec
         if m.total_distance_cm > 0:
             m.center_distance_percent = (m.center_distance_cm / m.total_distance_cm) * 100
         if m.total_time > 0:

@@ -14,6 +14,16 @@ build_log.txt
 # User-specific runtime state (kept on disk, never committed)
 behavior_recorder/config.json
 behavior_recorder/library/library.json
+behavior_recorder/rodentflow_live_session.json
 
-# Editor / tool sessions
+# Editor / agent workflow files
 .zcode/
+.zcodeignore
+AGENTS.md
+CLAUDE.md
+*.bak
+*.bak-*
+
+# Third-party reference downloads (not part of this repository)
+RodentFlow-Windows/
+RodentStudio-CoreML-Models/

@@ -17,6 +17,10 @@ class OFTFrameData:
     step_dist_cm: float = 0.0
     step_center_dist_cm: float = 0.0
     step_center_time_sec: float = 0.0
+    # Camera clock for event alignment; both default to time_sec when no
+    # CamTS CSV was supplied.
+    timestamp: float = 0.0
+    relative_time: float = 0.0
 
 
 @dataclass
@@ -72,3 +76,11 @@ class OFTVideoResult:
     speeds: List[float] = field(default_factory=list)
     positions: List[Tuple[float, float]] = field(default_factory=list)
     status: str = "completed"
+    # Event segmentation (empty unless Event/CamTS files were supplied).
+    event_rows: List[dict] = field(default_factory=list)
+    event_type_rows: List[dict] = field(default_factory=list)
+    event_info: Optional[object] = None
+    event_warnings: List[str] = field(default_factory=list)
+    # ROI used while analysing this video, so redrawing heatmap/trajectory
+    # after a later re-calibration cannot pair new ROI data with old positions.
+    roi_data: dict = field(default_factory=dict)
