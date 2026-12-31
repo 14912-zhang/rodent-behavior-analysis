@@ -148,6 +148,4 @@ scripts. The legacy dirs are kept mainly as model storage and historical
 reference — new development belongs in `behavior_main/` or `behavior_recorder/`.
 
 ## Docs
-
-- [`MANUAL_ROI_REVIEW_REPORT.md`](MANUAL_ROI_REVIEW_REPORT.md) — manual ROI calibration review notes
 - [`behavior_recorder/PRD.md`](behavior_recorder/PRD.md) — product spec for the recorder app
